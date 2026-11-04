@@ -1,0 +1,4 @@
+# 运行环境：Python 3.10+，需自备可用的 ComfyUI 实例（默认 127.0.0.1:8188）
+Pillow>=9.0
+numpy>=1.23
+requests>=2.28

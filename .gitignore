@@ -1,0 +1,30 @@
+# 生成的产物与本地环境，不入库
+work/
+deliver/
+experiments/
+dist/
+build/
+logs/
+output/
+input/
+.backup/
+_publish/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行期临时文件
+.comfy_spawn.lock
+.comfy_owner.json
+.colorize.lock
+.colorized.json
+*.log
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,103 @@
+{
+  "_source": "E:/QuarkDownloads/▶K2-漫画转真实-V3(目前最佳方案)/工作流/▶▷K2-漫转真Anything2Real-V3(目前最佳方案).json",
+  "_note": "只转写该工作流中 mode=0（启用）的 17 个节点，SeedVR2 组（251/259-268 等 mode=4）按原保存状态旁路，未纳入。节点编号与原文件一致。grep 可核对：347 是 8 步 euler/simple/denoise1 首采，343 是 4 步 er_sde/denoise0.18 二采，中间 346 放大 1.2 倍。运行时仅替换底模文件名（358），因为本机没有 Krea2-ultra_v16_int8_convrot。",
+  "358": {
+    "class_type": "UNETLoader",
+    "inputs": {"unet_name": "Krea2\\Krea2-ultra_v16_int8_convrot.safetensors", "weight_dtype": "default"}
+  },
+  "356": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {"model": ["358", 0], "lora_name": "Krea2-功能\\Krea2_Anything2RealCharacters-V3.safetensors", "strength_model": 1}
+  },
+  "353": {
+    "class_type": "Krea2OstrisEditModelPatch",
+    "inputs": {"model": ["356", 0], "kv_cache": true}
+  },
+  "354": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "qwen3vl_4b_fp8_scaled.safetensors", "type": "krea2", "device": "default"}
+  },
+  "355": {
+    "class_type": "VAELoader",
+    "inputs": {"vae_name": "qwen_image_vae.safetensors"}
+  },
+  "351": {
+    "class_type": "LoadImage",
+    "inputs": {"image": "example.png", "upload": "image"}
+  },
+  "349": {
+    "class_type": "ImageScaleToTotalPixels",
+    "inputs": {"image": ["351", 0], "upscale_method": "lanczos", "megapixels": 1.5, "resolution_steps": 8}
+  },
+  "345": {
+    "class_type": "Easy_QwenEdit2509",
+    "inputs": {
+      "clip": ["354", 0],
+      "vae": ["355", 0],
+      "image1": ["349", 0],
+      "latent_image": ["349", 0],
+      "auto_resize": "crop",
+      "vl_size": 1024,
+      "prompt": "transform the image to realistic photograph",
+      "system_prompt": "Describe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate."
+    }
+  },
+  "352": {
+    "class_type": "FluxKontextMultiReferenceLatentMethod",
+    "inputs": {"conditioning": ["345", 0], "reference_latents_method": "index_timestep_zero"}
+  },
+  "350": {
+    "class_type": "FluxKontextMultiReferenceLatentMethod",
+    "inputs": {"conditioning": ["345", 1], "reference_latents_method": "index_timestep_zero"}
+  },
+  "347": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 666,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": ["353", 0],
+      "positive": ["352", 0],
+      "negative": ["350", 0],
+      "latent_image": ["345", 2]
+    }
+  },
+  "348": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["347", 0], "vae": ["355", 0]}
+  },
+  "346": {
+    "class_type": "ImageScaleBy",
+    "inputs": {"image": ["348", 0], "upscale_method": "lanczos", "scale_by": 1.2}
+  },
+  "344": {
+    "class_type": "VAEEncode",
+    "inputs": {"pixels": ["346", 0], "vae": ["355", 0]}
+  },
+  "343": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 666,
+      "steps": 4,
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "simple",
+      "denoise": 0.18,
+      "model": ["353", 0],
+      "positive": ["352", 0],
+      "negative": ["350", 0],
+      "latent_image": ["344", 0]
+    }
+  },
+  "342": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["343", 0], "vae": ["355", 0]}
+  },
+  "339": {
+    "class_type": "SaveImage",
+    "inputs": {"images": ["342", 0], "filename_prefix": "k2v3"}
+  }
+}

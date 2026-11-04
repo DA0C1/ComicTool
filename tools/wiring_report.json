@@ -1,0 +1,308 @@
+{
+  "sites": [
+    {
+      "func": "run_manganinja_colorize",
+      "lines": [
+        2203,
+        2215,
+        2217,
+        2219,
+        2223
+      ],
+      "flags": [
+        "--line-dir",
+        "--out-dir",
+        "--engine",
+        "--style",
+        "--resolution",
+        "--seed",
+        "--max-refs",
+        "--only-files",
+        "--ref",
+        "--steps",
+        "--text-method",
+        "--upscale",
+        "--upscale-factor"
+      ],
+      "line": 2203
+    },
+    {
+      "func": "_download_worker",
+      "lines": [
+        4017,
+        4027,
+        4029,
+        4031
+      ],
+      "flags": [
+        "--line-dir",
+        "--out-dir",
+        "--style",
+        "--steps",
+        "--seed",
+        "--upscale",
+        "--upscale-factor",
+        "--auto-shutdown"
+      ],
+      "line": 4017
+    }
+  ],
+  "verdicts": [
+    {
+      "flag": "--auto-shutdown",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--engine",
+      "sent": true,
+      "consumed": false,
+      "kind": "DEAD",
+      "verdict": "DEAD 后端收了但从不读"
+    },
+    {
+      "flag": "--line-dir",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--max-refs",
+      "sent": true,
+      "consumed": false,
+      "kind": "DEAD",
+      "verdict": "DEAD 后端收了但从不读"
+    },
+    {
+      "flag": "--only-files",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--out-dir",
+      "sent": true,
+      "consumed": true,
+      "kind": "INERT",
+      "verdict": "INERT 只被 makedirs 碰过，不写文件"
+    },
+    {
+      "flag": "--realistic-denoise",
+      "sent": false,
+      "consumed": true,
+      "kind": "ORPHAN",
+      "verdict": "ORPHAN 后端支持但 GUI 从不发"
+    },
+    {
+      "flag": "--realistic-steps",
+      "sent": false,
+      "consumed": true,
+      "kind": "ORPHAN",
+      "verdict": "ORPHAN 后端支持但 GUI 从不发"
+    },
+    {
+      "flag": "--realistic-strength",
+      "sent": false,
+      "consumed": true,
+      "kind": "ORPHAN",
+      "verdict": "ORPHAN 后端支持但 GUI 从不发"
+    },
+    {
+      "flag": "--ref",
+      "sent": true,
+      "consumed": false,
+      "kind": "DEAD",
+      "verdict": "DEAD 后端收了但从不读"
+    },
+    {
+      "flag": "--resolution",
+      "sent": true,
+      "consumed": false,
+      "kind": "DEAD",
+      "verdict": "DEAD 后端收了但从不读"
+    },
+    {
+      "flag": "--seed",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--steps",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--style",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--text-method",
+      "sent": true,
+      "consumed": false,
+      "kind": "DEAD",
+      "verdict": "DEAD 后端收了但从不读"
+    },
+    {
+      "flag": "--upscale",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    },
+    {
+      "flag": "--upscale-factor",
+      "sent": true,
+      "consumed": true,
+      "kind": "LIVE",
+      "verdict": "LIVE"
+    }
+  ],
+  "progress": [
+    {
+      "token": "starting_comfyui",
+      "text": "[PROGRESS] starting_comfyui",
+      "file": "batch_colorize.py",
+      "line": 53,
+      "sample": "[PROGRESS] starting_comfyui",
+      "state": "SHOW"
+    },
+    {
+      "token": "all_done",
+      "text": "[PROGRESS] all_done",
+      "file": "batch_colorize.py",
+      "line": 113,
+      "sample": "[PROGRESS] all_done",
+      "state": "STRUCT"
+    },
+    {
+      "token": "{}/{}",
+      "text": "[PROGRESS] {}/{} {}",
+      "file": "batch_colorize.py",
+      "line": 70,
+      "sample": "[PROGRESS] 1/2/0001.png 12.3",
+      "state": "SHOW"
+    },
+    {
+      "token": "auto_shutdown",
+      "text": "[PROGRESS] auto_shutdown disabled, ComfyUI kept running",
+      "file": "batch_colorize.py",
+      "line": 119,
+      "sample": "[PROGRESS] auto_shutdown disabled, ComfyUI kept running",
+      "state": "SHOW"
+    },
+    {
+      "token": "skip",
+      "text": "[PROGRESS] skip {}/{} {} (not found)",
+      "file": "batch_colorize.py",
+      "line": 68,
+      "sample": "[PROGRESS] skip 1/2/0001.png 12.3 (not found)",
+      "state": "SHOW"
+    },
+    {
+      "token": "done",
+      "text": "[PROGRESS] done {} {}s",
+      "file": "batch_colorize.py",
+      "line": 81,
+      "sample": "[PROGRESS] done 1/2 0001.pngs",
+      "state": "SHOW"
+    },
+    {
+      "token": "realistic",
+      "text": "[PROGRESS] realistic {}/{} {}",
+      "file": "batch_colorize.py",
+      "line": 85,
+      "sample": "[PROGRESS] realistic 1/2/0001.png 12.3",
+      "state": "SHOW"
+    },
+    {
+      "token": "done_real",
+      "text": "[PROGRESS] done_real {} {}s",
+      "file": "batch_colorize.py",
+      "line": 97,
+      "sample": "[PROGRESS] done_real 1/2 0001.pngs",
+      "state": "SHOW"
+    },
+    {
+      "token": "upscale",
+      "text": "[PROGRESS] upscale {}/{} {} x{}",
+      "file": "batch_colorize.py",
+      "line": 102,
+      "sample": "[PROGRESS] upscale 1/2/0001.png 12.3 x2",
+      "state": "SHOW"
+    },
+    {
+      "token": "done_up",
+      "text": "[PROGRESS] done_up {} {}s",
+      "file": "batch_colorize.py",
+      "line": 109,
+      "sample": "[PROGRESS] done_up 1/2 0001.pngs",
+      "state": "SHOW"
+    },
+    {
+      "token": "error",
+      "text": "[PROGRESS] error {}: {}",
+      "file": "batch_colorize.py",
+      "line": 111,
+      "sample": "[PROGRESS] error 1/2: 0001.png",
+      "state": "SHOW"
+    }
+  ],
+  "dead_tk_vars": {
+    "pack_format_var": 3205,
+    "colorize_ref_var": 3312
+  },
+  "external_refs": [
+    {
+      "name": "MANGANINJA_DEFAULT_PS1",
+      "value": "E:\\ComicTool\\pipeline\\colorize_batch.ps1",
+      "line": 213,
+      "exists": false
+    },
+    {
+      "name": "MANGANINJA_DEFAULT_PY",
+      "value": "D:\\AI\\ComfyUI_Original_New\\ComfyUI\\.venv\\Scripts\\python.exe",
+      "line": 214,
+      "exists": true
+    },
+    {
+      "name": "COLORIZE_BATCH_PY",
+      "value": "E:\\ComicTool\\batch_colorize.py",
+      "line": 226,
+      "exists": true
+    },
+    {
+      "name": "COMFY_PYTHON_EXE",
+      "value": "D:\\AI\\ComfyUI_Original_New\\ComfyUI\\.venv\\Scripts\\python.exe",
+      "line": 227,
+      "exists": true
+    },
+    {
+      "name": "DEFAULT_OUT_DIR",
+      "value": "E:\\漫画下载",
+      "line": 385,
+      "exists": true
+    }
+  ],
+  "summary": {
+    "LIVE": 8,
+    "INERT": 1,
+    "DEAD": 5,
+    "ORPHAN": 3,
+    "CRITICAL": 0,
+    "dropped": 0,
+    "show_only": 10,
+    "dead_tk_vars": 2,
+    "missing_files": 1
+  }
+}
