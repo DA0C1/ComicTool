@@ -24,6 +24,15 @@ venv/
 .colorized.json
 *.log
 
+# 模型权重与测试图片（体积大，运行时下载）
+models/
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+test_imgs/
+
 # 系统
 .DS_Store
 Thumbs.db

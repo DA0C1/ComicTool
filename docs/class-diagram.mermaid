@@ -1,0 +1,112 @@
+classDiagram
+    %% ============================================================
+    %% 版本留存 + 三版本阅读器 + 归类迁移
+    %% ============================================================
+
+    class VersionInfo {
+        +str key
+        +str label
+        +str dir
+        +list~str~ files
+        +int page_count
+        +list~str~ missing
+        +list~str~ extra
+        +bool is_main
+        +bool complete
+        +int bytes
+    }
+
+    class VersionsInfo {
+        +str root
+        +str final_stage
+        +dict~str,VersionInfo~ versions
+        +list~str~ main_pages
+        +bool has_versions_dir
+        +dict manifest
+        +list~str~ warnings
+    }
+
+    class HtmlReader {
+        <<module>>
+        +str VERSIONS_DIR
+        +tuple STAGES
+        +tuple IMG_EXTS
+        +str MANIFEST
+        +int MAX_EMBED_BYTES
+        +int THUMB_MAX_W
+        +discover_versions(out_dir) VersionsInfo
+        +build_reader(out_dir, html_path, title, embed) str
+        +render_html(payload) str
+        +list_images(directory) list~str~
+        +prune_versions(out_root, dry_run) list~tuple~
+        +_read_metadata(root) dict
+        +_version_label(key, present_keys) str
+        +_data_uri(path, raw) str
+        +_json_for_script(payload) str
+    }
+
+    class VersionStore {
+        <<batch_colorize.py>>
+        +str VERSIONS_DIR
+        +str MANIFEST
+        +snapshot_stage(line_dir, stage, keep) bool
+        +read_manifest(line_dir) dict
+        +write_manifest(line_dir, data) bool
+        +stage_of_current(line_dir) str
+        +prune_versions(line_dir) bool
+    }
+
+    class Move {
+        +str src
+        +str dst
+        +str kind
+        +str comic
+        +str series
+        +str reason
+        +bool conflict
+        +int page_count
+    }
+
+    class OrganizeResult {
+        +list~Move~ moved
+        +list~tuple~ failed
+        +list~tuple~ skipped
+        +str undo_path
+    }
+
+    class LibraryOrganize {
+        <<module>>
+        +series_of(comic_name, meta) str
+        +plan_organize(out_root, rules) list~Move~
+        +apply_organize(plan, undo_path, dry_run) OrganizeResult
+        +undo_organize(undo_path) OrganizeResult
+        +_journal_append(path, rec) void
+        +_move_one(move) void
+        +_verify(move) bool
+    }
+
+    class GuiMakeHtml {
+        <<comic_downloader_gui.py>>
+        +make_html(out_dir, html_path) str
+        +_sorted_images(out_dir) list~str~
+        +_PACK_MAP dict
+        +_rebuild_existing_archives(manga_dir) list~tuple~
+        +_rename_sibling_archives(old_dir, new_dir) tuple
+    }
+
+    class IntakeListImages {
+        <<intake.py>>
+        +list_images(d, recursive) list~str~
+        +VERSIONS_DIR str
+    }
+
+    HtmlReader ..> VersionsInfo : 创建
+    VersionsInfo *-- VersionInfo : 组合
+    HtmlReader ..> VersionStore : 读取同一目录协议
+    GuiMakeHtml ..> HtmlReader : make_html 薄封装调用
+    IntakeListImages ..> HtmlReader : 共享 VERSIONS_DIR 常量（排除扫描）
+    LibraryOrganize ..> Move : 创建
+    LibraryOrganize ..> OrganizeResult : 创建
+    OrganizeResult *-- Move : 组合
+    LibraryOrganize ..> HtmlReader : 复用 list_images 页序口径
+    VersionStore ..> VersionInfo : manifest 结构一致

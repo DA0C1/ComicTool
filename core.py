@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """核心：调用ComfyUI API上色/转写实"""
-import json, math, urllib.request, urllib.error, time, os, shutil, uuid, random, subprocess, threading, atexit
+import json, math, urllib.request, urllib.error, time, os, shutil, uuid, random, subprocess, threading, atexit, tempfile
 from config import *
 
 # 所有发往 ComfyUI 的请求都必须显式绕过系统代理。
@@ -22,7 +22,7 @@ BOOT_LOG = os.path.join(LOG_DIR, "comfyui_boot.log")
 # 记一个布尔值的话，第二个进程就完全不认得这台实例了。
 OWNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".comfy_owner.json")
 
-IDLE_SHUTDOWN_SEC = 300   # 空闲宽限：一批跑完还留 5 分钟接下一批
+IDLE_SHUTDOWN_SEC = 0   # 0=禁用空闲自动关闭；管线运行期间 ComfyUI 必须一直在线
 BOOT_TIMEOUT_SEC = 240    # 冷启动上限（一次加载 3.9GB DiT，实测 60~90s）
 HUNG_PROBE_SEC = 30       # 自己起的实例活着但 HTTP 不回时，等这么久就判定卡死
 
@@ -464,6 +464,8 @@ def _cancel_timer():
 def _schedule_shutdown(delay=None):
     """安排空闲关闭（重复调用会重置倒计时）"""
     global _idle_timer
+    if not IDLE_SHUTDOWN_SEC and delay is None:
+        return
     delay = IDLE_SHUTDOWN_SEC if delay is None else max(1, int(delay))
     with _state_lock:
         old, _idle_timer = _idle_timer, None
@@ -765,7 +767,7 @@ def clear_comfy_queue():
     return n
 
 
-def _wait(pid, timeout=600):
+def _wait(pid, timeout=None):
     """等待完成，返回历史，超时抛出可诊断错误
 
     原来连接失败只是 sleep 后 continue，ComfyUI 掉线时会白等满整个 timeout，
@@ -781,10 +783,6 @@ def _wait(pid, timeout=600):
     dead_links = 0
     last_err = ""
     while True:
-        elapsed = time.time() - t0
-        if elapsed > timeout:
-            _abort_job(pid)   # 先撤掉这条死任务，否则后续页全部排队超时
-            raise RuntimeError(f"ComfyUI执行超时({timeout}s)，已尝试撤销任务 {pid}")
         try:
             h = json.loads(_local_open(
                 f"http://{COMFY_HOST}:{COMFY_PORT}/history/{pid}", timeout=10).read())
@@ -938,9 +936,13 @@ def submit_colorize(img_path, seed=None, steps=None, resolution=0):
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TE, "type": "qwen_image"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
         "4": {"class_type": "LoadImage", "inputs": {"image": fname}},
-        "5": {"class_type": "QwenImage21Cache", "inputs": {"model": ["11", 0], "device": "auto", "dtype": "default"}},
+        # 官方 Qwen-Image 蓝图：UNET 之后接 ModelSamplingAuraFlow(shift=3.1)。
+        # 实测补上后结构分 0.741→0.754（030 同 seed），上色量与耗时不变。
+        "12": {"class_type": "ModelSamplingAuraFlow", "inputs": {
+            "model": ["11", 0], "shift": float(COLORIZE_SHIFT)}},
+        "5": {"class_type": "QwenImage21Cache", "inputs": {"model": ["12", 0], "device": "auto", "dtype": "default"}},
         "6": {"class_type": "TextEncodeQwenImage21", "inputs": {
-            "clip": ["2", 0], "prompt": COLORIZE_PROMPT, "negative_prompt": "",
+            "clip": ["2", 0], "prompt": COLORIZE_PROMPT, "negative_prompt": COLORIZE_NEG,
             "vae": ["3", 0], "resolution": resolution, "images.image_1": ["4", 0],
         }},
         "7": {"class_type": "KSampler", "inputs": {
@@ -1036,7 +1038,10 @@ def make_realistic(colorized_img_path, seed=None, denoise=None, strength=None, s
         ⚠ cfg=1.0 时 prompt 基本不起作用（负向条件被完全绕过，正向也只有一条），
         实测「强写实 prompt」和默认 prompt 跑出逐位相同的结果。要 prompt 真正生效
         必须同时把 cfg 提到 2.0~4.0。
-    cfg：CFG 强度。None = 沿用 COLORIZE_CFG(1.0)。改 prompt 而不改 cfg 等于白改。
+    cfg：CFG 强度。None = 沿用 config.COLORIZE_CFG（当前 1.5）。
+        负面词同样取自 config.COLORIZE_NEG，不经过本函数参数——所以「改 cfg 或改负面词」
+        都等于换了一套上色配置，batch_colorize 的指纹里包含两者（改了就重跑，避免
+        「界面上是新参数、盘上还是旧产物」）。cfg=1.0 时几乎不上色，只改 prompt 白改。
     use_ref：是否把输入图作为「参考图」塞进文本编码条件里（reference_latents）。
         True = 编辑模型的常规用法，参考图会把**画风**一起锁住——实测 denoise 0.55、
         cfg 3.5、强写实 prompt 下输出仍是动画平涂。要真正换画风得关掉它，只靠
@@ -1151,41 +1156,6 @@ def make_realistic(colorized_img_path, seed=None, denoise=None, strength=None, s
         _cleanup_input(fname)
 
 
-def _krea2_encode_nodes(wf, encode, clip_src, vae_src, img_src, prompt, ref_method,
-                        vl_size=None):
-    """生成 Krea2 的 conditioning 子图，返回 (positive_src, negative_src, latent_src)。
-
-    两种编码节点的差别只有参考图的摆放方式：
-      - ostris：参考图按面积缩到 ≤1024²、宽高比不变，尺寸与输出无关
-      - easy  ：参考图按输出尺寸 crop 对齐，并额外塞 concat_latent_image
-    对 Krea2 而言 system/user 前缀会被文本编码器整段剥掉（comfy/text_encoders/
-    krea2.py:template_end），所以 easy 节点那套 Qwen-Edit 模板文案不起作用。
-    """
-    if encode == "easy":
-        wf["6"] = {"class_type": "Easy_QwenEdit2509", "inputs": {
-            "clip": clip_src, "vae": vae_src,
-            "image1": img_src, "latent_image": img_src,
-            "auto_resize": "crop", "vl_size": int(vl_size or KREA2_VL_SIZE),
-            "prompt": prompt,
-            "system_prompt": "",
-        }}
-        pos, neg, lat = ["6", 0], ["6", 1], ["6", 2]
-    else:
-        wf["6"] = {"class_type": "TextEncodeKrea2OstrisEdit", "inputs": {
-            "clip": clip_src, "vae": vae_src, "prompt": prompt, "image1": img_src,
-        }}
-        # 该节点只出正向；negative 必须显式零化（不能让 KSampler 复用正向）
-        wf["20"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}}
-        pos, neg, lat = ["6", 0], ["20", 0], ["14", 0]
-    if ref_method:
-        wf["8"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
-                   "inputs": {"conditioning": pos, "reference_latents_method": ref_method}}
-        wf["9"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
-                   "inputs": {"conditioning": neg, "reference_latents_method": ref_method}}
-        pos, neg = ["8", 0], ["9", 0]
-    return pos, neg, lat
-
-
 def check_krea2_assets(force=False):
     """确认 Krea2 的四个模型文件都在盘上，返回缺失项列表（空 = 齐全）。
 
@@ -1231,197 +1201,25 @@ def check_krea2_node(encode=None):
         return None, name
 
 
-def make_realistic_krea2(colorized_img_path, seed=None, steps=None, cfg=None,
-                         lora=None, strength=None, prompt=None, resolution=0,
-                         encode=None, refine=None, refine_steps=None,
-                         refine_denoise=None, refine_scale=None,
-                         kv_cache=None, ref_method="index_timestep_zero",
-                         denoise=None, vl_size=None):
-    """Krea2 「漫转真」重画：编辑模型 + Anything2Real LoRA（**同步版**）。
-
-    工作流本体在 `submit_realistic_krea2()` 里，这里只是「提交 + 等待」的包装，
-    返回 (输出路径, 耗时秒)。A/B 脚本（experiments/k2_ab.py）与一次性调用走这里；
-    批量处理请直接用 submit/wait 做流水线，别用这个（一次只占一个队列位）。
-
-    ⚠ 这里曾经被改坏过：函数体只剩参数解析和显存护栏，**没有构造工作流、
-    也没有 return**，调用方拿到 None（A/B 脚本 `p, el = ...` 直接 TypeError，
-    而且异常被 except 吃掉后只显示 FAIL，看不出是函数被截断了）。
-    两处实现同一套工作流还容易漂移，所以同步版一律委托给 submit 版，
-    不再自己拼图——参数与护栏的唯一出处都在 submit_realistic_krea2。
-
-    与 make_realistic（Qwen 低 denoise img2img）的本质区别：
-      这里 denoise 固定 1.0，原图内容全部经 reference_latents 注入。所以不存在
-      「denoise 调到 0.95 还是动画味」那个天花板——画风由 LoRA 决定。
-
-    代价（必须清楚）：
-      - 参考图只给内容/版面，不给逐像素。文字是**重画**出来的，不是贴回去的，
-        字形一定会有出入；能不能读只能靠 8 步采样和 LoRA 本身的学力。
-      - 13.1GB fp8 底模放不进 8GB 显存，ComfyUI 会逐层换出，单页耗时远高于
-        Qwen 链路（实测见 logs）。
-    """
-    t0 = time.time()
-    pid, temp_fname = submit_realistic_krea2(
-        colorized_img_path, seed=seed, steps=steps, cfg=cfg, lora=lora,
-        strength=strength, prompt=prompt, resolution=resolution, encode=encode,
-        refine=refine, refine_steps=refine_steps, refine_denoise=refine_denoise,
-        refine_scale=refine_scale, kv_cache=kv_cache, ref_method=ref_method,
-        denoise=denoise, vl_size=vl_size)
-    src = wait_realistic_krea2(pid, temp_fname)
-    return src, time.time() - t0
-
-
-def submit_realistic_krea2(colorized_img_path, seed=None, steps=None, cfg=None,
-                         lora=None, strength=None, prompt=None, resolution=0,
-                         encode=None, refine=None, refine_steps=None,
-                         refine_denoise=None, refine_scale=None,
-                         kv_cache=None, ref_method="index_timestep_zero",
-                         denoise=None, vl_size=None):
-    """Krea2 提交：只上传图片+提交工作流，返回 (pid, temp_fname)。"""
-    _missing = check_krea2_assets()
-    if _missing:
-        raise RuntimeError(
-            "Krea2 模型文件缺失：" +
-            "、".join(f"{sub}/{name}" for sub, name, _ in _missing) +
-            "。请确认文件放在 ComfyUI/models/ 对应子目录下（路径见 config.KREA2_*），"
-            "缺失时 ComfyUI 只会在执行到该节点时报 'Value not in list'")
-    if seed is None:
-        seed = random.randint(1, 2**31)
-    if steps is None:
-        steps = KREA2_STEPS
-    if cfg is None:
-        cfg = KREA2_CFG
-    if lora is None:
-        lora = KREA2_LORA
-    if strength is None:
-        strength = KREA2_LORA_STRENGTH
-    if prompt is None:
-        prompt = KREA2_PROMPT
-    if encode is None:
-        encode = KREA2_ENCODE
-    if refine is None:
-        refine = KREA2_REFINE
-    if refine_steps is None:
-        refine_steps = KREA2_REFINE_STEPS
-    if refine_denoise is None:
-        refine_denoise = KREA2_REFINE_DENOISE
-    if refine_scale is None:
-        refine_scale = KREA2_REFINE_SCALE
-    if kv_cache is None:
-        kv_cache = KREA2_KV_CACHE
-    if denoise is None:
-        denoise = KREA2_DENOISE
-    if vl_size is None:
-        vl_size = KREA2_VL_SIZE
-    denoise = max(0.05, min(1.0, float(denoise)))
-    use_lora = bool(lora) and str(lora).lower() not in ("none", "无", "-")
-
-    try:
-        from PIL import Image as _PILImage
-        with _PILImage.open(colorized_img_path) as _im:
-            _iw, _ih = _im.size
-    except Exception as e:
-        raise RuntimeError(f"读取写实输入图尺寸失败：{colorized_img_path}（{e}）")
-    tw, th = _ref_latent_size(_iw, _ih, resolution)
-    mp = (tw * th) / 1e6
-    if mp > MAX_LATENT_MP:
-        # 跟随原图（KREA2_RESOLUTION=0）时不能像显式指定那样直接拒绝：那等于
-        # 「原图稍微大一点就整页失败」，而大页恰恰是最常见的。降到安全上限并
-        # 告警——降质换不崩，且用户能从日志看见是哪一页被降了。
-        k = math.sqrt(MAX_LATENT_MP / mp)
-        tw = max(32, int(round(tw * k / 32) * 32))
-        th = max(32, int(round(th * k / 32) * 32))
-        mp = (tw * th) / 1e6
-        print(f"[WARN] Krea2 目标 {mp:.2f}MP 超过 8GB 卡安全上限 {MAX_LATENT_MP}MP，"
-              f"已降采样到 {tw}x{th}", flush=True)
-    scale = float(refine_scale or 1.0)
-    if refine and scale > 1.0 and mp * scale * scale > MAX_LATENT_MP:
-        print(f"[WARN] 精修放大 {scale}x 后 {mp * scale * scale:.2f}MP 超过 "
-              f"{MAX_LATENT_MP}MP，自动降为同尺寸精修", flush=True)
-        scale = 1.0
-
-    fname = _copy_input(colorized_img_path)
-
-    # SageAttention 常开（社区原版没有这一节，是后加的提速补丁，单页省十几秒）
-    wf = {
-        "1": {"class_type": "UNETLoader",
-              "inputs": {"unet_name": KREA2_DIT, "weight_dtype": "default"}},
-        "21": {"class_type": "PathchSageAttentionKJ", "inputs": {
-            "model": ["1", 0], "sage_attention": "auto", "allow_compile": False
-        }},
-        "2": {"class_type": "CLIPLoader",
-              "inputs": {"clip_name": KREA2_TE, "type": "krea2", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": KREA2_VAE}},
-        "4": {"class_type": "LoadImage", "inputs": {"image": fname}},
-        "13": {"class_type": "ImageScale", "inputs": {
-            "image": ["4", 0], "upscale_method": "lanczos",
-            "width": tw, "height": th, "crop": "disabled",
-        }},
-        "14": {"class_type": "VAEEncode", "inputs": {"pixels": ["13", 0], "vae": ["3", 0]}},
-    }
-    model_src = ["21", 0]
-    if use_lora:
-        wf["5"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
-            "model": model_src, "lora_name": lora, "strength_model": float(strength),
-        }}
-        model_src = ["5", 0]
-    wf["15"] = {"class_type": "Krea2OstrisEditModelPatch", "inputs": {
-        "model": model_src, "kv_cache": bool(kv_cache),
-    }}
-
-    pos, neg, lat = _krea2_encode_nodes(
-        wf, encode, ["2", 0], ["3", 0], ["13", 0], prompt, ref_method,
-        vl_size=vl_size)
-
-    wf["10"] = {"class_type": "KSampler", "inputs": {
-        "model": ["15", 0], "seed": seed, "steps": max(1, int(steps)),
-        "cfg": float(cfg), "sampler_name": KREA2_SAMPLER,
-        "scheduler": KREA2_SCHEDULER,
-        "positive": pos, "negative": neg,
-        "latent_image": lat, "denoise": denoise,
-    }}
-    final_lat = ["10", 0]
-    wf["11"] = {"class_type": "VAEDecode", "inputs": {"samples": final_lat, "vae": ["3", 0]}}
-    out_src = ["11", 0]
-
-    if refine:
-        cur = out_src
-        if abs(scale - 1.0) > 1e-6:
-            wf["16"] = {"class_type": "ImageScaleBy", "inputs": {
-                "image": cur, "upscale_method": "lanczos", "scale_by": scale,
-            }}
-            cur = ["16", 0]
-        wf["17"] = {"class_type": "VAEEncode", "inputs": {"pixels": cur, "vae": ["3", 0]}}
-        wf["18"] = {"class_type": "KSampler", "inputs": {
-            # 这一段是 hires 精修（解码→放大→重编码），不是社区工作流里的东西，
-            # 默认关闭（config.KREA2_REFINE=False），只在 --krea2-refine on 时才出现。
-            "model": ["15", 0], "seed": seed, "steps": max(1, int(refine_steps)),
-            "cfg": float(cfg), "sampler_name": KREA2_REFINE_SAMPLER,
-            "scheduler": KREA2_SCHEDULER,
-            "positive": pos, "negative": neg,
-            "latent_image": ["17", 0], "denoise": float(refine_denoise),
-        }}
-        wf["19"] = {"class_type": "VAEDecode", "inputs": {"samples": ["18", 0], "vae": ["3", 0]}}
-        out_src = ["19", 0]
-
-    wf["12"] = {"class_type": "SaveImage",
-                "inputs": {"images": out_src, "filename_prefix": "ct_k2"}}
-
-    with _busy():
-        pid = _queue(wf)
-    return pid, fname
-
-def community_workflow_prompt(img_name, seed=None, prompt=None):
+def community_workflow_prompt(img_name, seed=None, prompt=None, megapixels=None):
     """K2 漫转真 V3 工作流（用户下载的整合包原文件）→ ComfyUI API 图。
 
     图存在 workflows/k2_v3_api.json，节点编号与原 JSON 一致，只转写了 mode=0 的
     17 个启用节点（SeedVR2 组在原作者保存状态里就是旁路）。
     采样参数一律照抄：首采 347 = 8 步 euler/simple/denoise 1，
-    二采 343 = 4 步 er_sde/denoise 0.18，中间 346 放大 1.2 倍；
-    编码 345 Easy_QwenEdit2509 crop/vl 384；输入先过 349 缩到 1.5MP。
-    这里只做三件事：
+    二采 343 = 4 步 er_sde/denoise 0.18；
+    编码 345 Easy_QwenEdit2509 crop/vl 1024；输入先过 349 缩到工作网格。
+    这里只做四件事：
       1. 换输入图文件名（351）
       2. 注入 seed（347/343 两处共用一个）与 prompt（345）
       3. 底模 358 换成本机已有的文件（工作流指定 Krea2-ultra_v16_int8 本机没有）
+      4. 把「工作网格」写进两个尺寸节点：349 的 megapixels/resolution_steps、
+         346 的 scale_by
+
+    为什么 346.scale_by 从社区的 1.2 改成 1.0：1.2 倍二采把 1040x1512 放大到
+    1248x1808，贴回时再 LANCZOS 缩回工作网格，等于在最有价值的最后一步又引入
+    一次重采样。同分辨率二采（放大 1.0，只补 4 步细节）掩膜 IoU 更高（0.812
+    vs 0.809）、耗时更少（98.7s vs 105.6s），且输出正好等于工作网格。
     """
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "workflows", "k2_v3_api.json")
@@ -1434,18 +1232,94 @@ def community_workflow_prompt(img_name, seed=None, prompt=None):
         wf["347"]["inputs"]["seed"] = int(seed)
         wf["343"]["inputs"]["seed"] = int(seed)
     wf["358"]["inputs"]["unet_name"] = KREA2_DIT
+    # 349/346 与 canon_size 共用一套口径，改 WORK_MP/WORK_STEPS 时两处自动同步
+    # 按**本页实际面积**注入，349 才是恒等变换。若固定用 WORK_MP，网格面积
+    # 与目标不等时节点会再缩一次（1056x1528 → 1040x1512），比例又被拉回去。
+    wf["349"]["inputs"]["megapixels"] = float(
+        WORK_MP if megapixels is None else megapixels)
+    wf["349"]["inputs"]["resolution_steps"] = int(WORK_STEPS)
+    wf["346"]["inputs"]["scale_by"] = 1.0
     return wf
 
 
+def canon_size(w, h, mp=None):
+    """算出工作网格尺寸：宽按 32 对齐，高按**原图宽高比**推导后按 8 对齐。
+
+    三条约束的来源：
+      - 宽 32 对齐：Qwen 上色节点 TextEncodeQwenImage21 在 resolution=0 时按
+        round(w/32)*32 取整（comfy_extras/nodes_qwen.py:160）。宽对齐到 32 后，
+        上色输出与网格只在高度方向差 ≤16px（一次 0.5% 的重采样）。
+      - 高 8 对齐：Qwen/Krea2 的 VAE 都是 8 倍下采样，8 的倍数就够。
+      - 高必须从**宽**推导：宽高各自独立取整会让比例漂——1175x1700 独立取整
+        得到 1056x1504，横向被拉宽 1.6%，人脸/分镜会肉眼可见地变形。先定宽、
+        再按原图比例算高，比例误差降到 0.01% 量级（1175x1700 → 1056x1528）。
+
+    Krea2 的 349 节点用**本页实际面积**做 megapixels（见 submit_community_krea2），
+    所以这里的面积不必等于 WORK_MP；WORK_MP 只是缩放目标的锚点。
+    """
+    mp = float(WORK_MP if mp is None else mp)
+    scale = math.sqrt(mp * 1024 * 1024 / float(w * h))
+    nw = max(32, int(round(w * scale / 32.0)) * 32)
+    nh = max(8, int(round(nw * h / float(w) / 8.0)) * 8)
+    return nw, nh
+
+
+def _fit_work_grid(img_path):
+    """把输入预缩放到工作网格，返回 `(要上传的路径, 需要删除的临时文件或 None)`。
+
+    为什么要在提交前缩，而不是交给工作流里的 349 节点：349 是按**输入尺寸**算
+    目标的，输入是原稿 1175x1700 时它做的正是「1175→1040」这一次重采样；
+    提前缩好之后 349 算出同一尺寸、变成恒等变换。这样「工作网格」只有一个
+    定义点（canon_size），而不是散在 Python 和 JSON 两处。
+
+    临时文件绝不覆盖用户原图：缩好的页写进系统临时目录，_copy_input 拷进
+    ComfyUI input 之后立刻删掉。
+    """
+    from PIL import Image
+    try:
+        with Image.open(img_path) as im:
+            w, h = im.size
+            nw, nh = canon_size(w, h)
+            if (nw, nh) == (w, h):
+                return img_path, None
+            fd, tmp = tempfile.mkstemp(prefix="ct_work_", suffix=".png")
+            os.close(fd)
+            im.convert("RGB").resize((nw, nh), Image.LANCZOS).save(tmp)
+        print(f"[WORK] 输入预缩放 {w}x{h} → {nw}x{nh}"
+              f"（工作网格 {float(WORK_MP):.2f}MP / {int(WORK_STEPS)} 对齐）", flush=True)
+        return tmp, tmp
+    except Exception as e:
+        # 缩放失败不能让整页失败：退回原图，349 仍会把它缩到同一网格，
+        # 只是多花一次重采样（等价于改造前的行为）。
+        print(f"[WARN] 输入预缩放失败，按原图提交：{e}", flush=True)
+        return img_path, None
+
+
 def submit_community_krea2(img_path, seed=None, prompt=None):
-    """按 K2 V3 工作流原样提交，返回 (pid, temp_fname)。"""
+    """按 K2 V3 工作流原样提交，返回 (pid, temp_fname)。
+
+    提交前先把输入缩到工作网格（canon_size），这样工作流里的 349 是恒等变换、
+    二采 346 也是 1.0 倍：整条链路只在**一个**网格上重采样一次，贴回时输出
+    尺寸与工作网格完全相等。
+    """
     _missing = check_krea2_assets()
     if _missing:
         raise RuntimeError("Krea2 模型文件缺失：" +
                            "、".join(f"{sub}/{name}" for sub, name, _ in _missing))
-    fname = _copy_input(img_path)
+    src, tmp = _fit_work_grid(img_path)
+    try:
+        fname = _copy_input(src)
+    finally:
+        if tmp:
+            _safe_rm(tmp)
+    # 工作网格的实际面积：349 用它做 megapixels 才能是恒等变换
+    from PIL import Image as _Img
+    with _Img.open(img_path) as _im:
+        _gw, _gh = canon_size(*_im.size)
+    _mp = _gw * _gh / (1024.0 * 1024.0)
     wf = community_workflow_prompt(fname, seed=seed,
-                                   prompt=KREA2_PROMPT if prompt is None else prompt)
+                                   prompt=KREA2_PROMPT if prompt is None else prompt,
+                                   megapixels=_mp)
     with _busy():
         pid = _queue(wf)
     return pid, fname

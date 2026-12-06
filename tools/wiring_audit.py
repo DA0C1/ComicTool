@@ -41,9 +41,6 @@ INTENTIONAL_PARAMS = {
         "8GB 卡默认分块已够用；仅在命令行做显存排障时手动调",
     "--upscale-vae-tile":
         "同上，只在命令行排障时手动调",
-    "--post-whiten":
-        "白点归一化默认常开（config.POSTPROC_WHITEN=1.0），实测幂等且不伤彩色区；"
-        "GUI 不做开关，需要关掉只在命令行排障时用",
 }
 
 

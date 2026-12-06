@@ -28,6 +28,9 @@ LOWRES_EDGE = 800             # 长边低于此值，超分也救不回细节
 CROSS_RATIO = 1.25            # 宽/高 超过此值基本是跨页（横图）
 TINY_EDGE = 300               # 长边低于此值多半是图标/广告条
 RAW_KEEP_EXTS = (".png",)
+# 递归列图时要跳过的子目录：_versions 是三版本留存（与 batch_colorize /
+# html_reader 的约定同名），assets 是 HTML 外链图，都不是漫画页。
+_SKIP_DIRS = {"_versions", "assets"}
 
 
 # ------------------------------------------------------------------ 基础工具
@@ -49,13 +52,19 @@ def _natural_key(name):
 
 
 def list_images(d, recursive=True):
-    """列出目录里的图片，按自然序排好。"""
+    """列出目录里的图片，按自然序排好。
+
+    recursive 只用于「本地素材导入」（一个根目录下多个章节目录一起导入），
+    但必须跳过 _versions/：那是三版本留存目录（original/color/real 各一份整章），
+    算进去会让预检报出 4 倍的页数、并把「原线稿 vs 放大后的写实图」当成同一本的
+    页去做尺寸一致性检查，结论全是假的。
+    """
     if not os.path.isdir(d):
         return []
     found = []
     if recursive:
         for root, dirs, files in os.walk(d):
-            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in _SKIP_DIRS]
             for f in files:
                 if f.lower().endswith(IMG_EXTS) and not f.startswith("."):
                     found.append(os.path.join(root, f))

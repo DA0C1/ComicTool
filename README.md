@@ -1,66 +1,86 @@
-# ComicTool 漫画上色工具
+# ComicTool 漫画下载 + AI 上色 / 写实 / 超分
 
-Qwen-Image-2.1 补色 + 可选写实化 / VOSR2 超分，输出可直接打包 CBZ / PDF / HTML。
+Windows 桌面工具：下载漫画 → 文字检测 → Qwen 上色/补全 → Krea2 写实 → 贴回原文 → VOSR2 超分 → 打包 CBZ / PDF / HTML。
 
-## 三个入口
+## 当前管线
 
-| 入口 | 用途 | 是否就地覆盖原图 |
-|---|---|---|
-| `comic_downloader_gui.py` | 主界面：下载、补色、打包一条龙 | 是 |
-| `batch_colorize.py` | 只做补色，可续跑，适合批处理 | 是 |
-| `main.py` | 最简单的命令行，结果另存到 `_color.png` | 否 |
+```
+原图
+  → 缩到工作分辨率（1.5MP 网格）
+  → PyTorch comictextdetector（CUDA）文字检测
+  → Qwen 上色（12 步）
+  → 文字区域涂绿 + Qwen 补全（12 步）
+  → Krea2 写实（双采）
+  → 原文字贴回
+  → VOSR2 2x 超分
+  → 输出
+```
 
-三条路径的画质处理完全一致（都经过 `postproc.py`），只是输出位置与功能范围不同。
+检测已从 ONNX Runtime 换成 **PyTorch + CUDA**，不再有 ORT 长进程死锁；模型只加载一次，约 0.1–0.2 秒/页。
 
-## 前置
-
-ComfyUI 需要能访问（默认 `127.0.0.1:8188`）。GUI 与 `batch_colorize.py` 会自动拉起
-实例并在任务结束后关闭；`main.py` 不负责启动，需先手动开好。
-
-## 常用命令
+## 安装
 
 ```bash
-# 图形界面（推荐）
+pip install -r requirements.txt
+python tools/setup_detector.py
+```
+
+`setup_detector.py` 会下载：
+
+- `work/ctd_pytorch/comictextdetector.pt`（约 77MB，PyTorch 权重）
+- `work/ctd_pytorch/repo/`（dmMaze/comic-text-detector 推理代码）
+
+`work/` 已在 `.gitignore`，模型和中间产物不会进仓库。
+
+还需要一个可用的 ComfyUI（默认 `127.0.0.1:8188`），以及 `workflows/` 里的三个 API 工作流。
+
+## 入口
+
+| 入口 | 用途 |
+|---|---|
+| `comic_downloader_gui.py` | 主界面：下载、补色、写实、超分、打包一条龙 |
+| `batch_colorize.py` | 只跑补色/写实/超分，可续跑 |
+
+```bash
+# GUI
 python comic_downloader_gui.py
 
-# 批量补色：就地覆盖，可中断续跑
-python batch_colorize.py --line-dir <黑白漫画目录> --out-dir <同目录>
+# 批量：就地覆盖，可中断续跑
+python batch_colorize.py --line-dir <漫画目录> --out-dir <同目录> --style realistic
 
-# 补色 + 写实，指定写实强度档
-python batch_colorize.py --line-dir <目录> --out-dir <同目录> --style realistic
-
-# 命令行最简用法：结果另存，不改原图
-python main.py <黑白漫画目录> -o <输出目录> [-r]
+# 指定页
+python batch_colorize.py --line-dir <目录> --out-dir <同目录> --v2 --only-files 0001.png
 ```
 
-## 画质相关的两个概念
+## 版本产物
 
-**白点归一化**（默认开）：补色会完全重绘画面，白底会泛米黄。写回前按原图纯白区
-把白底拉回纯白，实测白底染色 0.0315 → 0.0069（−78%），而需上色区饱和度只掉 2.7%，
-结构分 0.715 → 0.728。幂等，重跑无副作用。
+漫画目录下会保留：
 
-**线条增强**（默认关）：重绘会吃掉网点和线条锐度，加步数无效（实测 15/20/28 步
-高频比 0.175/0.180/0.173）。开启后按原图把墨迹高频回注回去：中度档结构分
-0.728 → 0.779、强力档到 0.795，代价是需上色区饱和度降 17%~19%（颜色略浑）。
-纯线稿、厚网点页建议开，彩页建议关。
-
-```bash
-# 命令行开线条增强（0=关，0.6 轻，1.0 中，1.4 强）
-python batch_colorize.py --line-dir <目录> --out-dir <目录> --post-inject 1.0
+```
+_versions/original/   原稿
+_versions/color/      上色版
+_versions/real/       写实版（贴字前）
+主目录                最终 2x 成品
 ```
 
-## 配置
+HTML 打包会按实际存在的版本生成阅读器（原版 / 上色 / 写实）。
 
-`config.py`：步数、分辨率上限、写实预设、后处理强度、路径等。
-步数默认 20，**不建议为了画质加步数**（实测无收益，详见
-`docs/漫画下载与AI补色-统一设计方案.md` 4.10 节）。
+## 已知限制
 
-## 验证
+- 单卡串行：上色+补全约 150 秒/页，写实约 100 秒/页，超分约 20 秒/页，合计约 4.5–5 分钟/页。
+- 纯黑/纯白/纯色页会跳过上色、补全、写实，只做原样复制 + 超分。
+- 空文字掩膜不会提交补全，避免整页重绘。
+- 文字检测模型为 GPL-3.0，仅用于个人合法内容。
 
-```bash
-python comic_downloader_gui.py --self-test    # 逻辑自检 44 项
-python comic_downloader_gui.py --smoke-test   # 冒烟测试
-python tools/wiring_audit.py                  # 前后端参数接线审计
-python tools/test_lifecycle.py                # ComfyUI 生命周期
-python tools/test_resume.py                   # 断点续跑
+## 目录
+
+```
+comic_downloader_gui.py   GUI / 下载 / 队列
+batch_colorize.py         批量入口
+pipeline_v2.py            检测→上色→补全→写实→贴字→超分
+detect_worker.py          PyTorch CUDA 文字检测子进程
+html_reader.py            HTML 三版本阅读器
+library_organize.py       系列归类
+workflows/                ComfyUI API 工作流
+tools/setup_detector.py   下载检测模型与代码
 ```

@@ -1,0 +1,103 @@
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant GUI as comic_downloader_gui
+    participant CZ as batch_colorize.py
+    participant VS as VersionStore
+    participant FS as 文件系统
+    participant HR as html_reader
+
+    %% ============================================================
+    %% 流程一：补色 + 版本快照 + 打包（主链路）
+    %% ============================================================
+    rect rgb(240, 248, 255)
+    Note over U,HR: 流程一　补色落盘 → 快照 → 打包 → HTML
+    U->>GUI: 点「开始」（勾选自动补色 + 格式 HTML）
+    GUI->>GUI: _build_colorize_cmd(out_dir, ...)  --out-dir == line_dir（就地覆盖）
+    GUI->>CZ: _run_colorize_job(cmd)
+    CZ->>CZ: 解析 --keep-versions / config.KEEP_VERSIONS
+    CZ->>VS: stage_of_current(line_dir)
+    VS->>FS: listdir(line_dir) 非递归取页集
+    VS-->>CZ: "original"
+    CZ->>VS: snapshot_stage(line_dir, "original")
+    VS->>FS: 目标 _versions/original/ 是否已存在
+    alt 已存在（重跑）
+        VS-->>CZ: False（不覆盖，保住原图）
+    else 不存在
+        VS->>FS: copy2 → _versions/.tmp_original/
+        VS->>FS: os.replace 逐文件进 _versions/original/
+        VS->>FS: 最后写 manifest.json（提交标记）
+        VS-->>CZ: True
+    end
+    CZ->>FS: 逐页推理并 _write_back 就地覆盖主目录
+    CZ->>VS: stage_of_current → "color" → snapshot_stage("color")
+    CZ-->>GUI: rc / ok_pages / fail_pages
+    GUI->>HR: build_reader(out_dir, out_root/name.html)
+    HR->>HR: discover_versions(out_dir)
+    HR->>FS: 读 manifest.json + 三个子目录 list_images
+    HR->>HR: final_stage=real → 该版本 files 指向主目录（is_main=True）
+    HR->>HR: total_bytes×4/3 vs MAX_EMBED_BYTES → 选 L0/L1/L2
+    HR->>FS: 写 html（L0 全 base64 / L2 写 assets/<名>_files/<stage>/）
+    HR-->>GUI: html 路径
+    GUI->>GUI: 日志「已重新打包彩色版 HTML」
+    end
+
+    %% ============================================================
+    %% 流程二：老目录（无 _versions）降级
+    %% ============================================================
+    rect rgb(250, 250, 245)
+    Note over HR,FS: 流程二　历史目录兼容
+    GUI->>HR: build_reader(老目录, x.html)
+    HR->>HR: discover_versions → has_versions_dir=False
+    HR->>HR: versions={"original": 主目录}
+    HR->>HR: single=True → 跳过封面选择页，直接进阅读
+    HR-->>GUI: 单版本 HTML（仍 base64 内嵌，保住自检断言）
+    end
+
+    %% ============================================================
+    %% 流程三：按系列归类 + 撤销
+    %% ============================================================
+    rect rgb(245, 255, 245)
+    Note over U,FS: 流程三　归类迁移与回滚
+    U->>GUI: 管理窗口「按系列归类」
+    GUI->>LO: plan_organize(out_root)
+    activate LO
+    LO->>FS: scandir(out_root) 非递归
+    LO->>LO: _manager_is_manga 过滤 + series_of(目录名, metadata)
+    LO->>FS: 探测同名 .cbz/.pdf/.html 是否存在
+    LO->>FS: 探测 dst 是否已存在 → conflict=True
+    LO-->>GUI: list[Move]（dir + 对应 archive 各一条）
+    deactivate LO
+    GUI->>U: 预览清单（N 项 / M 项冲突）
+    U->>GUI: 确认
+    GUI->>LO: apply_organize(plan, out_root/_organize_undo.json)
+    activate LO
+    loop 每条 Move（目录先、包后）
+        LO->>FS: 追加 journal 行（JSONL, flush）
+        LO->>FS: os.replace(src, dst)
+        alt EXDEV 跨盘
+            LO->>FS: copy2 → 校验页数/字节 → 删源
+        end
+        LO->>FS: 追加结果行 status=done/failed
+    end
+    LO->>FS: compact 成 _organize_undo.json（status=done）
+    LO-->>GUI: OrganizeResult
+    deactivate LO
+    GUI->>GUI: 日志逐条「已移动 / 失败：原因」
+
+    U->>GUI: 点「撤销上次整理」
+    GUI->>LO: undo_organize(undo_path)
+    activate LO
+    LO->>FS: 读 journal，按 seq 逆序
+    loop 每条
+        LO->>FS: dst 存在且 page_count/bytes 匹配？
+        alt 匹配
+            LO->>FS: os.replace(dst, src)
+        else 不匹配
+            LO-->>LO: 跳过，记 failed（防覆盖用户新文件）
+        end
+    end
+    LO->>FS: status=rolled_back
+    LO-->>GUI: OrganizeResult
+    deactivate LO
+    end

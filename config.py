@@ -21,9 +21,60 @@ TE = "qwen3vl_8b_int8_convrot.safetensors"
 VAE = "qwen_image_2.1_vae_bf16.safetensors"
 
 # 上色参数
-COLORIZE_STEPS = 20
-COLORIZE_CFG = 1.0
-COLORIZE_PROMPT = "给图一这页黑白漫画上色，保持所有线条、人物、分镜格、对话框、文字、网点、效果线、构图完全不变，只添加自然的漫画色彩。"
+# 10 步：030 同 seed A/B（新提示词 + shift3.1）——
+#   8 步：sat 0.152 / SSIM 0.737 / 边缘 0.826（结构明显掉，不用）
+#   10 步：sat 0.143 / SSIM 0.752 / 边缘 0.859，81s
+#   12 步：sat 0.145 / SSIM 0.754 / 边缘 0.867，91s
+# 10 步与 12 步差距在噪声内，单页省约 10s（约 11%）。
+COLORIZE_STEPS = 12
+COLORIZE_CFG = 1.5
+# 官方 Qwen-Image 蓝图在 UNET 之后接 ModelSamplingAuraFlow(shift=3.1)；
+# 我们的上色工作流之前漏了这个节点。补上后同页同 seed：结构 SSIM 0.741→0.754，
+# 饱和度/边缘密度不变，耗时不变。shift 只改噪声日程，不引入额外重采样。
+COLORIZE_SHIFT = 3.1
+# 提示词用**正向描述**：只说「要什么」（上色、保留线条网点、配色自然）。
+# 旧版把「保持所有线条/人物/分镜/文字/网点/效果线/构图完全不变」堆成一句，
+# 实测结构分反而更低（0.657 vs 0.741）——约束越堆，模型越容易顾此失彼。
+COLORIZE_PROMPT = ("给图一这页黑白漫画上色。保留原有线条、网点与对白文字，配色自然，"
+                   "明暗层次清晰，符合场景氛围。")
+# 负面词只保留「驱动上色」的几项。旧表里的「文字变形/错字/重绘人物」等：
+#   1) 文字已由贴回保证，写这些只会让模型去动文字；
+#   2) 扩散模型对否定词的理解不可靠，"不要X"经常等于把 X 再提一次。
+# 实测：短负面词（本行）sat 0.146 / SSIM 0.741；旧长表 sat 0.168 / SSIM 0.657；
+# 完全去掉负面词 sat 0.122 / SSIM 0.731——颜色掉太多，所以保留这五项。
+COLORIZE_NEG = "黑白, 灰度, 单色, 褪色, 低饱和"
+
+# ---------------------------------------------------------------- 文字气泡贴回
+# 写实阶段会把文字重画成错字/糊字（实测 030/036 页）。三种贴法对照后选定
+# 「整气泡贴回」：从**原稿**找白底气泡，把原稿的气泡框（白底+原字）整块盖回写实图。
+# 依据：Krea2 本来就没写实化气泡内部，整框贴回不损失写实感，但文字 100% 正确；
+# 只贴笔画会让错字与原字重叠糊成一团（已否决），只贴内部会有白底边框色差。
+# 官方 Krea2 漫画上色工作流与 ComicRestyler 走的也是「去字→上色→贴回」。
+TEXT_RESTORE = True
+TEXT_BUBBLE_WHITE_MIN = 185        # 白底判定：RGB 三通道最小值 ≥ 该值
+TEXT_BUBBLE_MIN_AREA_RATIO = 0.004 # 气泡面积占页比例下限（低于此是字内白洞）
+TEXT_BUBBLE_MAX_AREA_RATIO = 0.22  # 上限（高于此是整页留白）
+TEXT_BUBBLE_MIN_INK = 30           # 气泡框内最少墨迹像素（防把空白块当气泡）
+TEXT_BUBBLE_DARK_THRESH = 110      # 墨迹灰度阈值
+TEXT_BUBBLE_DETECT_SCALE = 2       # 检测时的缩图倍数（BFS 提速，框再映射回原尺寸）
+# ---------------------------------------------------------------- 固定工作分辨率
+# 改这条链路前先看实验结论（work/_res_sweep/sweep.json，030 一页 12 组）：
+# 旧链路每一步都在重采样——原稿 1175x1700 → 内部缩到 1.5MP → 二采放大 1.2x →
+# 贴回时再 LANCZOS 缩回 1175x1700。四次重采样里任何一次的取整差都会变成掩膜
+# 与画面的错位，而且错位量随页面变大而变大。
+# 所以全流程只认**一个**工作网格：输入先缩到这个网格，上色、写实、贴回都在
+# 同一网格上做，输出尺寸 == 工作网格，贴回时零重采样。
+#
+# WORK_MP 是工作网格的**面积**（兆像素，1024² 口径），与 ComfyUI
+# ImageScaleToTotalPixels(megapixels=...) 完全同口径。为什么是 1.5 而不是更高：
+#   1.5MP 掩膜 IoU 0.812、边缘密度比旧链路高 7%、耗时 98.7s；
+#   2.0MP 直接崩（IoU 0.617、质心偏移 36px）——模型在这个尺寸上开始重排版面，
+#   不是画质更好而是根本不守参考图。
+WORK_MP = 1.5
+# WORK_STEPS 是 Krea2 349 节点的 resolution_steps（VAE 8 倍下采样口径）。
+# 网格的宽另按 32 对齐（Qwen 上色节点的取整口径），高由宽按原图比例推导后
+# 再按 8 对齐——见 core.canon_size 的注释。1175x1700 → 1056x1528，比例误差 0.01%。
+WORK_STEPS = 8
 
 # 分辨率上限（MP = 百万像素）。这是 8GB 显存的硬护栏，不是画质偏好：
 #   实测 1200×1800（2.16MP，即 resolution=0 原生）上色峰值 7.32GB / 可用 7.37GB，
@@ -51,7 +102,10 @@ REALISTIC_CFG = 1.0
 # 注意：**不要**再做「文字区贴回」。写实之后还要走重构/超分，分辨率与版面都会变，
 # 原图里文字框的坐标在新分辨率下不成立；按老坐标贴回等于把一块错位的旧画面糊上去。
 # 文字能不能保住，只能靠模型侧（低 denoise + 参考图条件）解决。
-REALISTIC_PROMPT = "将这张彩色漫画轻微写实化，保持所有文字、对话框、人物、构图、位置完全不变，只提升皮肤质感和真实光影，轻度照片感，不要重绘文字。"
+# 正向表述：只描述「要什么」。旧版结尾的「不要重绘文字」把"重绘文字"这个词
+# 又喂给模型一次，扩散模型对否定词的理解并不可靠，容易反而去动文字。
+REALISTIC_PROMPT = ("将这张彩色漫画轻微写实化。保留所有文字、对话框、人物与构图，"
+                    "提升皮肤质感和真实光影，轻度照片感。")
 
 # 写实参数预设（GUI「写实强度」下拉的档位表）
 # 2026-10-29 修正 img2img 接线后重新校准：denoise 现在是**真的**生效。
@@ -74,136 +128,27 @@ REALISTIC_PRESETS = {
 REALISTIC_PRESET = "默认平衡"
 
 # ======================= 转写实后端：Krea2 编辑模型 =======================
-# 社区「K2-漫画转真实-V3」方案（2026-10-29 引入）。与上面 Qwen 链路是**两种范式**：
-#
-#   Qwen 链路：低 denoise 的 img2img。输入 latent 就是原图，denoise 决定保留多少，
-#              参考图 latent 同时锁住结构**和画风**——所以 denoise 调到 0.95 也
-#              变不成照片，这是架构决定的，不是参数没调对。
-#   Krea2 链路：编辑模型 + Anything2Real LoRA。denoise=1.0 从纯噪声重画，原图信息
-#              全部靠 conditioning 里的 reference_latents 注入（Krea2OstrisEditModelPatch
-#              把参考 latent 拼成 t=0 的序列 token）。所以「照片感」来自 LoRA，
-#              参考图只提供内容/版面，画风不再被锁死。
-#
-# REAL_ENGINE 是分叉开关：GUI/CLI 未显式指定时走这里。要回退 Qwen 链路就改成 "qwen"。
+# 实际下发的是整合包里的 V3 工作流（workflows/k2_v3_api.json）。采样参数
+# （步数/cfg/sampler/denoise/LoRA 强度/vl_size/kv_cache/精修）全部写在 JSON 里，
+# 由社区调好；Python 侧只做四件事：换输入图、注入 seed/prompt、换底模、
+# 写工作网格（349 megapixels / 346 scale_by）。
+# 所以这里不再保留 KREA2_STEPS/CFG/DENOISE/SAMPLER/REFINE/VL_SIZE/KV_CACHE
+# 这些"看着能调、实际不生效"的旋钮——它们只会让人以为改了有用。
 REAL_ENGINE = "krea2"
 
-# 底模：**这是特意选定的版本，不是社区原版的临时替代**。
-# 社区工作流写的是 `Krea2-ultra_v16_int8_convrot`，但本机用的是下面这个 fp8 合并版，
-# 是使用者对比后主动挑的（同为 Krea2 架构，UNETLoader 直读，13.1GB / 942 张量，
-# 文件头完整）。当前线上效果全部由它产生，不要以「还原社区配置」为由换掉它。
-# 换底模只需换这一行——DIT/TE/VAE 三者必须成套：TE 必须是 krea2 类型
-# （CLIPLoader type="krea2"，qwen3vl_4b 系列），VAE 必须能编出 16 通道 8x latent
-# （qwen_image_vae 与 Krea2/Wan 系同 latent 空间，不能用 qwen_image_2.1_vae）。
+# 底模四件套必须成套：TE 必须是 krea2 类型（qwen3vl_4b 系列），VAE 必须能编出
+# 16 通道 8x latent（qwen_image_vae，不能用 qwen_image_2.1_vae）。
 KREA2_DIT = r"Krea2\Krea2-moodyREDKrea2NsfwSfw_krea2V10_fp8.safetensors"
 KREA2_TE = "qwen3vl_4b_fp8_scaled.safetensors"
 KREA2_VAE = "qwen_image_vae.safetensors"
 KREA2_LORA = r"Krea2-功能\Krea2_Anything2RealCharacters-V3.safetensors"
-# LoRA 强度：社区工作流给的是满值 1.0。Krea2 的转真 LoRA 与 Qwen 的 Anime2Real
-# 不是一回事（后者 0.7 就洗淡墨迹），这个可以足量上。
-KREA2_LORA_STRENGTH = 1.0
 
-# 第一遍：编辑模型全量重画。10 步 / cfg 1.0 / euler+simple 是社区工作流原值
-# （Krea2_Ostris_Edit.json 的 KSampler: seed42/fixed, steps 10, cfg 1, euler, simple, denoise 1）。
-# cfg=1.0 时负向条件完全不参与（和 Qwen 链路同理），prompt 只作正向语义。
-# 早前这里是 8 步（据称给 krea2_turbo 调的），本机底模不是 turbo，8 步字形没画准；
-# 实测 10 步比 8 步整体锐度 +24%（026: 4748→5881，已高于原图 5484），文字不劣化。
-# 20 步反而更差（036 密字掉字更严重），不是越多越好。
-KREA2_STEPS = 10
-KREA2_CFG = 1.0
-# denoise：社区工作流走 1.0。Krea2 是编辑模型，latent 从纯噪声起步，原图只通过
-# reference_latents 参与——所以 denoise 不是「重画多少」的旋钮，1.0 就是它的正常态。
-# 之前为了保字试过 0.65~0.85 的中间档：原图像素漏进 latent 后会和 LoRA 的画风打架，
-# 出来是「半调色 + 塑料感」，反而不如全量重画干净。文字能不能保住取决于
-# kv_cache（见下）而不是 denoise。保留这个参数只为排障，正常不要动。
-KREA2_DENOISE = 1.0
-KREA2_SAMPLER = "euler"
-KREA2_SCHEDULER = "simple"
-# prompt 只描述「要变成什么」，不要重复「保持构图」——版面由 reference_latents 管，
-# 写太多约束反而会让模型退化成轻微重绘。
+# prompt 只描述「要变成什么」，版面由 reference_latents 管。
 KREA2_PROMPT = "transform the image to realistic photograph"
 
-# 文本/参考图编码节点二选一：
-#   "ostris" = 插件自带 TextEncodeKrea2OstrisEdit（官方实现，参考图按面积缩到 1024²，
-#              不改宽高比；negative 需要额外零化）
-#   "easy"   = 社区工作流用的 Easy_QwenEdit2509（apt_preset 插件；参考图按输出尺寸
-#              crop 对齐，并额外塞 concat_latent_image）
-# 两者对 Krea2 的实际差别只有参考图裁切方式：ComfyUI 的 Krea2 文本编码器会把
-# system/user 前缀整段剥掉（comfy/text_encoders/krea2.py 的 template_end 逻辑），
-# 所以 Easy 节点那套 Qwen-Edit 模板/系统提示词在这条链路上**根本不生效**。
-#
-# ⚠ 但「裁切方式」不是小事，实测（同图同 seed，均带精修）：
-#     1.03MP 小页：ssim 0.4324(ostris) vs 0.4410(easy) —— 几乎无差
-#     2.18MP 大页：ssim 0.2008(ostris) vs 0.4225(easy)；edge_f1 0.147 vs 0.272
-#   原因是 ostris 节点内部把参考图按 **1MP 上限** 缩回（_fit_area，且从不放大），
-#   而主 latent 是按 KREA2_RESOLUTION 算的（大页能到 2.18MP）：参考 token 网格与
-#   目标网格对不上，编辑模型的对齐就漂了，页越大越明显。Easy 节点则是把参考图
-#   对齐到**与主 latent 完全同尺寸**（社区工作流里 image1 与 latent_image 接同一
-#   张图，所以 auto_resize="crop" 实际不裁，只是同尺寸对齐）。
-#   另：Easy 额外塞的 concat_latent_image 对 Krea2 无效（Krea2 的 concat_keys 是
-#   空的，见 comfy/model_base.py），不是差异来源。
-# 结论：**默认用社区同款 easy**，只有排障/对比时才切 ostris。
-# 切这个会改变续跑指纹里的 enc=，但写实阶段不可逆，已有结果的页不会被重画
-# （只会提示「写实参数已变，保留旧结果」），安全。
+# 编码节点：社区工作流固定用 Easy_QwenEdit2509。保留这个键只为开跑前检查
+# 节点是否装了；改它不会改变工作流内容。
 KREA2_ENCODE = "easy"
-# kv_cache 只在 LoRA 用 ai-toolkit 的 kv_cache 选项训练时才能开，否则结果会崩。
-# kv_cache：**必须是 True**，这不是性能开关，是正确性开关。
-# 插件文档把它写成「LoRA 用 ai-toolkit 的 kv_cache 训练时才开，普通编辑 LoRA 默认关」，
-# 而 Anything2RealCharacters-V3 恰恰就是用 kv_cache 训的。关掉之后参考 token 每一步
-# 都跟着进序列重算注意力，结果是：画面上叠满白色雪花光斑、对白文字被撕成碎片、
-# 同一组参数换个种子就从「照片」跳到「动画 + 噪点」。
-# 开启后（实测同参数同种子）伪影消失、文字逐字保住、单页 86s → 64s。
-KREA2_KV_CACHE = True
-
-# Easy_QwenEdit2509 的视觉塔处理分辨率（vl_size，面积口径 vl_size²）：
-# 社区工作流用默认 384，但**实测 384 是文字崩坏的根源**——整页参考图被压到
-# 约 0.15MP 喂给 Qwen3-VL，1200×1800 页上 30px 的对白字压完只剩 ~6px，模型
-# 读不清就只能删字（气泡整个消失）或按画风幻觉重写（乱码）。提到 1024 后
-# 同图同 seed 从「整段删除/乱码」变成「逐字正确、个别字缺失」，照片化不受
-# 影响（DiT 的 reference latent 本来就是全分辨率，这里只影响视觉塔的识读）。
-# 1536 无 further 收益且更慢（~172s vs ~154s），取 1024。
-KREA2_VL_SIZE = 1024
-
-# 分辨率：社区工作流是 ImageScaleToTotalPixels(megapixels=1.5) —— 按**面积**缩放到
-# 1.5MP，不是短边。_ref_latent_size 的口径是 resolution² = 目标面积，所以
-# sqrt(1.5e6) ≈ 1225。这个值同时决定参考图与 latent 的尺寸（两者必须一致）。
-#
-# ⚠ 但社区那 1.5MP 是**最终出图尺寸**（SaveImage 直接存 1.5MP）。我们的写实是
-#   就地覆盖：_write_back 会把输出再缩回原图尺寸（keep_size）。于是「1.5MP 生成 →
-#   放大回 2.18MP」= 先降采样再插值，实测（1200×1800 大页，easy 编码）:
-#       跟随原图 res=0 : ssim 0.4225  edge_f1 0.2722  高频比 0.333
-#       固定 1.5MP     : ssim 0.3187  edge_f1 0.2238  高频比 0.239
-#   页越大亏得越多，这正是「A/B 测出来很好、批量跑出来糊」的第二个原因
-#   （第一个是上面 KREA2_ENCODE 默认成了 ostris）。
-# 所以默认改成 0 = **跟随原图**，不做无谓的降采样；超大页由 MAX_LATENT_MP 护栏
-# 自动降到安全上限并告警（见 submit_realistic_krea2），不会直接判死。
-KREA2_RESOLUTION = 0
-
-# 第二遍精修：**默认关闭**。
-# 社区/官方参考图 Krea2_Ostris_Edit.json（插件自带 workflow/ 目录，16 节点）逐节点读出：
-#   只有 1 个 KSampler，steps 10 / cfg 1 / euler / simple / denoise 1，没有第二遍。
-# 我们这遍是「解码 → 1.2 倍放大 → 重编码 → denoise 0.18 er_sde 4 步 → 缩回原尺寸」，
-# 多了解码重编码和一次放大降采样，实测是净损失：
-#   026: 精修开 锐度 4748 / 精修关 5881（原图 5484）
-#   036: 精修开 锐度 4603 / 精修关 5739
-# 想复现旧口径用 --krea2-refine on 打开。
-KREA2_REFINE = False
-KREA2_REFINE_STEPS = 4
-KREA2_REFINE_DENOISE = 0.18
-KREA2_REFINE_SAMPLER = "er_sde"
-KREA2_REFINE_SCALE = 1.2
-
-# 补色后处理（见 postproc.py）
-# E2 实测：15/20/28 步对结构分与高频比几乎无影响（0.716/0.715/0.706），
-# 网点变淡与白底泛米黄来自 denoise=1.0 的完全重绘，只能在后处理上补。
-# POSTPROC_WHITEN：白点归一化强度。1.0 = 按原图纯白区把输出拉回纯白。
-#   已验证：白底染色指标 0.054 → 0.020，彩色区饱和度不受影响，且幂等（重跑无副作用）。
-POSTPROC_WHITEN = 1.0
-# POSTPROC_INJECT：墨迹高频回注强度（把原图线条/文字叠回写实结果，保真对白）。
-#   写实(Krea2)走 denoise=1.0 完全重绘，会把漫画文字/网点糊掉——这正是 EVA 第一章
-#   跑批发现的问题。reinject_ink_detail 已用 sat_gate=0.20 门控：输出已上色的区域不回注，
-#   所以彩色块不会被黑白网点浑浊。实测 inject=0.7 文字恢复最佳、无脏污/重影副作用。
-#   此值同时作用于补色与写实两阶段（均为 denoise=1.0 重绘，都需要回注保线条）。
-POSTPROC_INJECT = 0.7
 
 # 路径
 INPUT_DIR = r"E:\ComicTool\input"

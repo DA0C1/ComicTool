@@ -178,7 +178,9 @@ import json
 import os
 import queue
 import random
+import html
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import shutil
 import socket
 import subprocess
@@ -190,6 +192,13 @@ import tkinter as tk
 import zipfile
 from io import BytesIO
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
+
+# 拖拽依赖：装了 tkinterdnd2 就启用，没装自动降级为「导入TXT」按钮
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    _DND_OK = True
+except Exception:
+    _DND_OK = False
 from PIL import Image, ImageTk
 
 import requests
@@ -233,7 +242,7 @@ SINGLETON_PORT = 37465       # 单实例回环端口锁
 # V3.6.0：本地上色集成常量（下载→自动补色→打包闭环）
 # 说明：ps1 / conda-python / 分块拼接 / 文字贴回 / CLIP 参考这一整套常量已随
 # 「管理窗口 ps1 分支」一并删除——它们驱动的 pipeline/colorize_batch.ps1 从未存在过。
-MANGANINJA_DEFAULT_STEPS = 20
+MANGANINJA_DEFAULT_STEPS = 10   # 下面 import config 后会与 COLORIZE_STEPS 同步
 MANGANINJA_DEFAULT_SEED  = 0  # 0=随机
 # v3.11：补色引擎 / 分辨率 / 风格（Qwen-Image-2.1 与 MOSS 走 ComfyUI，MangaNinja 走 ps1）
 COLORIZE_BATCH_PY        = r"E:\ComicTool\batch_colorize.py"
@@ -242,7 +251,9 @@ COMFY_PYTHON_EXE         = r"D:\AI\ComfyUI_Original_New\ComfyUI\.venv\Scripts\py
 # 而是「参考图/潜变量尺寸」——直接决定显存峰值。
 # 实测 1200×1800 原生 = 2.16MP，峰值 7.32GB / 可用 7.37GB，再往上就是 OOM。
 COLORIZE_RES_DEFAULT     = "原生"        # 原生=0：保持原图尺寸（唯一实测验证过的路径）
-COLORIZE_RES_OPTIONS     = ("原生", "1.0MP", "1.5MP", "2.0MP", "3.0MP")
+# 工作网格固定为 1.5MP（core.canon_size），上色阶段选别的尺寸只会让写回多一次
+# 重采样。选项收成单值，旧配置里的 "1.5MP" 之类不会被恢复。
+COLORIZE_RES_OPTIONS     = ("原生",)
 COLORIZE_REALISTIC       = False        # False=平涂赛璐璐贴线稿；True=写实重绘
 # v3.12：超分。补色阶段只出 1.5MP 左右，4K 靠一步式超分顶上去。
 # 注意：VOSR2 首次运行要拉约 7GB 模型。
@@ -283,29 +294,13 @@ if not COLORIZE_REALISTIC_PRESETS:
 if COLORIZE_REALISTIC_DEFAULT not in COLORIZE_REALISTIC_PRESETS:
     COLORIZE_REALISTIC_DEFAULT = "默认平衡"
 
-# 线条增强（postproc.reinject_ink_detail 的 alpha）。
-# 背景：补色是 denoise=1.0 的完全重绘，实测 15/20/28 步对高频比毫无影响
-# （0.175/0.180/0.173），网点与线条锐度是重绘+VAE 编解码吃掉的。
-# 开启后按原图把墨迹高频回注回输出亮度：高频比 0.18 → 0.27、结构分 0.72 → 0.78。
-# 权重受输出饱和度门控，上过色的彩色块不回注；但彩色区仍会略降饱和，
-# 所以默认关，让用户按页面类型自己选——纯线稿/厚网点开，彩页关。
-COLORIZE_INJECT_LABELS = {"关": 0.0, "轻度": 0.6, "中度": 1.0, "强力": 1.4}
-COLORIZE_INJECT_DEFAULT = "关"
-
-
-def _inject_alpha(label):
-    """界面档位 -> alpha；认不出按关闭。"""
-    return float(COLORIZE_INJECT_LABELS.get(str(label or "").strip(), 0.0))
-
-
-def _postproc():
-    """延迟导入 postproc：打包精简或文件缺失时返回 None，让自检报失败而不是崩。"""
-    try:
-        import postproc as _pp
-        return _pp
-    except Exception:
-        return None
-
+# 上色步数跟随后端：GUI 会把 --steps 显式下发，写死一个旧值会盖掉 config 的
+# 调优结果（12→10 步的收益在 GUI 上会完全消失）。
+try:
+    MANGANINJA_DEFAULT_STEPS = int(getattr(_app_cfg, "COLORIZE_STEPS",
+                                           MANGANINJA_DEFAULT_STEPS))
+except Exception:
+    pass
 
 # 补色子进程收尾判定。summary 行由 batch_colorize 输出：
 #   [PROGRESS] summary ok=12 fail=0 skip=3 cached=3 total=15
@@ -316,7 +311,7 @@ _CZ_SUMMARY_RE = re.compile(
 # 原来写 4 小时，而 200 页 × 85s ≈ 4.7 小时，跑到 4 小时整就正好把正在跑的那页
 # 砍掉，前面全白干，而且用户完全不知道为什么。现在只要子进程还在吐 [PROGRESS]
 # 就不算超时，只有 ComfyUI 真挂住（一页超 15 分钟没动静）才触发。
-COLORIZE_IDLE_TIMEOUT_SEC = 15 * 60
+COLORIZE_IDLE_TIMEOUT_SEC = None
 
 # 机器可读进度行（batch_colorize 每完成一页发一条）：
 #   [PROGRESS] progress stage=color done=4 total=12 eta=312
@@ -365,49 +360,262 @@ def _cz_progress_text(stage, done, total, eta, prefix=""):
 # 主界面「开始」和漫画管理窗口的「补色」都走这一条路径。历史上这里有两套实现：
 # 一套调 batch_colorize.py，另一套调 pipeline/colorize_batch.ps1 —— 后者在本机
 # 从未存在过，所以那条路径上的参考池/CLIP 匹配/彩色 CBZ 全部是空转。
-def _build_colorize_cmd(line_dir, style="manga", steps=20, seed=0,
-                        up_mode=None, up_factor=1, resolution=None,
-                        realistic_preset=None, inject=None):
-    """构造 batch_colorize.py 的命令行。所有补色入口都必须从这里出。"""
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？、）】》」』]+", re.I)
+_URL_TRAIL = ".,;:!?)]}>&=% ，。；：！？、）】》」』'\""
+
+
+def _url_clean(cand):
+    """去掉包裹符和尾部标点；成对的右括号保留（维基这类 URL 会用到）。"""
+    s = html.unescape(cand).strip().strip("<>\"'")
+    # 紧贴正文的中文：只在中文段前面是 ASCII 字母/数字/#/& 时裁掉。
+    # 这样 .../a这是说明 会裁，而 .../路径 这种真中文路径会保留。
+    m = re.search(r"(?<=[A-Za-z0-9#&])[\u4e00-\u9fff]+$", s)
+    if m:
+        s = s[:m.start()]
+    while s and s[-1] in _URL_TRAIL:
+        if s[-1] == ")" and s.count("(") >= s.count(")"):
+            break
+        if s[-1] == "]" and s.count("[") >= s.count("]"):
+            break
+        s = s[:-1]
+    return s
+
+
+def _url_valid(u):
+    """只认 http/https + 有主机名；主机必须有域名点、localhost 或 IPv4。"""
+    try:
+        p = urlsplit(u)
+        if p.scheme.lower() not in ("http", "https"):
+            return False
+        host = (p.hostname or "").strip()
+        if not host:
+            return False
+        if "." not in host and host != "localhost" and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host):
+            return False
+        _ = p.port          # 端口非法会抛 ValueError
+        return True
+    except Exception:
+        return False
+
+
+_TRACK_PARAMS = {"spm", "from", "share_token", "timestamp", "share_source"}
+
+
+def _url_key(u):
+    """归一化键：协议/主机小写、默认端口去掉、末尾斜杠去掉、去跟踪参数和 fragment。"""
+    p = urlsplit(u)
+    host = (p.hostname or "").lower()
+    try:
+        port = p.port
+    except Exception:
+        port = None
+    netloc = host + (":%d" % port if port and port not in (80, 443) else "")
+    q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+         if not k.lower().startswith("utm_") and k.lower() not in _TRACK_PARAMS]
+    return urlunsplit((p.scheme.lower(), netloc, p.path.rstrip("/"), urlencode(q), ""))
+
+
+_CHAPTER_NAME_RE = re.compile(
+    r"(第\s*[\d一二三四五六七八九十百千零〇两]+\s*[话話集回巻卷册冊部篇期季])"
+    r"|(\b(?:ch|vol|ep|chapter|episode)\.?\s*\d+)"
+    r"|(\d+\s*[话話集回巻卷册冊季])"
+    r"|(\d{2,4}\s*$)", re.I)
+
+
+def _looks_like_chapter_name(text):
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith(("名:", "名称:", "title:")):
+        return True
+    return bool(_CHAPTER_NAME_RE.search(s))
+
+
+def parse_url_items(text):
+    """解析输入：返回 (urls, overrides)。
+
+    支持两种写法：
+      https://a.com/1
+      https://a.com/2 | 海贼王 第1091话
+    竖线两侧哪边是链接都行；没有竖线的行按普通链接处理。
+    """
+    urls = extract_urls(text)
+    overrides = {}
+    for line in (text or "").splitlines():
+        if "|" not in line:
+            continue
+        left, right = line.split("|", 1)
+        for a, b in ((left, right), (right, left)):
+            found = extract_urls(a)
+            name = b.strip()
+            # 只认「像章节名」的一侧：聊天里「推荐 | https://…」不会被误当目录名
+            if found and _looks_like_chapter_name(name):
+                overrides[found[0]] = name
+                break
+    return urls, overrides
+
+
+def _extract(text):
+    """返回 (urls, 候选数, 无效数, 重复数)。"""
+    out, seen = [], set()
+    cands = invalid = dup = 0
+    for m in _URL_RE.finditer(text or ""):
+        cands += 1
+        u = _url_clean(m.group(0))
+        if not _url_valid(u):
+            invalid += 1
+            continue
+        k = _url_key(u)
+        if k in seen:
+            dup += 1
+            continue
+        seen.add(k)
+        out.append(u)
+    return out, cands, invalid, dup
+
+
+def extract_urls(text):
+    """从任意文本提取 http/https 链接：清洗边界 → 校验 → 归一化去重。"""
+    return _extract(text)[0]
+
+
+def extract_urls_report(text):
+    """返回 (urls, 候选数, 无效数, 重复数)，供界面提示提取质量。"""
+    return _extract(text)
+
+
+def _build_colorize_cmd(line_dir, style="manga", steps=None, seed=0,
+                        up_mode=None, up_factor=1, keep_versions=True,
+                        pipeline_v2=True, **kwargs):
+    """构造 batch_colorize.py 的命令行（v2 唯一管线）。"""
     cmd = [COMFY_PYTHON_EXE, COLORIZE_BATCH_PY,
            "--line-dir", line_dir,
-           # 补色就地覆盖原图，out-dir 只用来放 .colorized.json 状态文件
            "--out-dir", line_dir,
            "--style", "realistic" if style == "realistic" else "manga",
-           "--steps", str(int(steps or 20)),
-           # 已上色的页不再重复推理：重复触发不会把彩色页再染一遍
-           "--skip-color"]
+           "--steps", str(int(steps or MANGANINJA_DEFAULT_STEPS)),
+           "--keep-versions" if keep_versions else "--no-keep-versions"]
     if seed and int(seed) > 0:
         cmd += ["--seed", str(int(seed))]
     if up_mode:
         cmd += ["--upscale", up_mode, "--upscale-factor", str(int(up_factor or 1))]
-    if resolution:
-        cmd += ["--resolution", str(resolution)]
-    # 写实强度只在写实模式下有意义：纯补色模式下发这些参数等于白改后端默认值
-    if style == "realistic":
-        preset = COLORIZE_REALISTIC_PRESETS.get(str(realistic_preset or ""))
-        if preset:
-            # 档位名一起传：后端在 Qwen 引擎下按名字查 config 档位表；Krea2 引擎
-            # 跑 config 里社区实测的固定参数，这串数值会被忽略（只作指纹展示）。
-            cmd += ["--real-preset", str(realistic_preset)]
-            cmd += ["--realistic-denoise", "%.2f" % float(preset["denoise"]),
-                    "--realistic-strength", "%.2f" % float(preset["strength"]),
-                    "--realistic-steps", str(int(preset["steps"]))]
-            # cfg 与 lora 是可选档位：老预设没写就走后端 config 默认值，
-            # 不会因为新增键把已有配置打成「未知档位」
-            if preset.get("cfg") is not None:
-                cmd += ["--realistic-cfg", "%.2f" % float(preset["cfg"])]
-            if preset.get("lora"):
-                cmd += ["--realistic-lora", str(preset["lora"])]
-    # 线条增强：只有非零才下发，0 等于关闭，不发参数就用后端默认（也是关）
-    alpha = _inject_alpha(inject) if inject is not None else 0.0
-    if alpha > 0:
-        cmd += ["--post-inject", "%.2f" % alpha]
+    cmd += ["--v2"]
     return cmd
 
 
+def comfy_queue_busy(timeout=1.5):
+    """探测 ComfyUI 队列里有没有任务（正在跑或排队中）。
+
+    为什么需要它：清理队列发的是 `/interrupt`，打断的是**此刻正在跑的那个任务**，
+    不管它是谁提交的。任何"顺手清理一下"的路径都会把别人正在跑的出图实验整页打掉
+    （ComfyUI 日志里只留一句 `Global interrupt (no prompt_id specified)`）。
+
+    探测不到（ComfyUI 没起 / 端口不通 / 网络错误）一律按"不忙"处理：这种时候
+    `/interrupt` 打不到任何东西，清理本身是空操作。
+    只读，不改任何状态；也不触发 ComfyUI 启动。
+    """
+    import urllib.request as _u
+    host, port = "127.0.0.1", 8188
+    opener = None
+    try:
+        # 用 sys.modules 里已经加载的 core 读地址：core 若已在跑，说明地址就是
+        # 用户在用的那份；没加载过也不主动 import（自检不该拉起后端模块）。
+        _mod = sys.modules.get("core")
+        if _mod is not None:
+            host = getattr(_mod, "COMFY_HOST", host)
+            port = getattr(_mod, "COMFY_PORT", port)
+            opener = getattr(_mod, "_local_open", None)
+        else:
+            try:
+                import config as _cfg   # 只有 host/port 这种纯常量，无副作用
+                host = getattr(_cfg, "COMFY_HOST", host)
+                port = getattr(_cfg, "COMFY_PORT", port)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    url = "http://%s:%s/queue" % (host, port)
+    try:
+        if opener is not None:
+            raw = opener(url, timeout=timeout).read()
+        else:
+            # 不走系统代理：本机回环被代理挡掉的坑 core 里已经踩过一次
+            raw = _u.build_opener(_u.ProxyHandler({})).open(
+                url, timeout=timeout).read()
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("queue_running") or data.get("queue_pending"))
+
+
+def _selftest_purge_allowed(purge_comfy=False):
+    """自检能不能清 ComfyUI 队列：默认不能，必须 --purge-comfy 且队列空闲。
+
+    自检本身不该有破坏性副作用。历史上这条路径会调 `core.clear_comfy_queue()`，
+    把同时在跑的 GPU 实验整页打掉——那是别人的工作，不是本进程的任务。
+    """
+    if not purge_comfy:
+        print("[SKIP purge] 自检默认不清理 ComfyUI 队列"
+              "（需要时显式加 --purge-comfy，且队列必须空闲）", flush=True)
+        return False
+    if comfy_queue_busy():
+        print("[SKIP purge] ComfyUI 有任务在跑，跳过清理", flush=True)
+        return False
+    return True
+
+
+_JOB_HANDLE = None
+
+
+def _ensure_job_object():
+    """Windows Job：GUI 退出时自动杀掉所有补色子进程，避免孤儿进程抢锁/抢 GPU。"""
+    global _JOB_HANDLE
+    if _JOB_HANDLE:
+        return _JOB_HANDLE
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC),
+                        ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        _JOB_HANDLE = k32.CreateJobObjectW(None, None)
+        info = EXT()
+        info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(_JOB_HANDLE, 9, ctypes.byref(info), ctypes.sizeof(info))
+    except Exception:
+        _JOB_HANDLE = None
+    return _JOB_HANDLE
+
+
 def _run_colorize_job(cmd, on_line=None, timeout=COLORIZE_IDLE_TIMEOUT_SEC,
-                      should_stop=None):
+                      should_stop=None, purge=False):
     """跑一个补色子进程，解析 [PROGRESS] 行，返回结构化结果。
 
     返回 {rc, ok_pages, fail_pages, skip_pages, elapsed, timed_out, cancelled, errors}
@@ -417,6 +625,10 @@ def _run_colorize_job(cmd, on_line=None, timeout=COLORIZE_IDLE_TIMEOUT_SEC,
     看门狗必须独立成线程——for line in p.stdout 在子进程不说话时永远阻塞，
     之后的 p.wait(timeout=) 根本执行不到（第一版把超时写在那里的写法完全无效）。
     should_stop 用于「用户点了取消」：不传的话取消要等整本跑完才生效。
+
+    purge：取消/超时后要不要清 ComfyUI 队列。**默认 False**——清理是破坏性动作
+    （打断的是此刻正在跑的任务，不论是谁提交的），只有「用户主动取消自己刚提交的
+    补色」这条路径才显式传 True。自检、CLI 批量、未来的自动化一律不传。
     """
     import subprocess as _sp
     res = {"rc": None, "ok_pages": 0, "fail_pages": 0, "skip_pages": 0,
@@ -428,9 +640,19 @@ def _run_colorize_job(cmd, on_line=None, timeout=COLORIZE_IDLE_TIMEOUT_SEC,
     wd = None
     p = None
     try:
+        # cwd 必须是项目目录：batch_colorize 用相对路径找 workflows/config，
+        # 从快捷方式/WMI 启动时 GUI 的 cwd 不一定是 E://ComicTool，会直接退出 1
+        _cwd = os.path.dirname(os.path.abspath(cmd[1])) if len(cmd) > 1 else None
         p = _sp.Popen(cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT,
                       text=True, encoding="utf-8", errors="replace",
+                      cwd=_cwd,
                       creationflags=0x08000000)  # CREATE_NO_WINDOW：不弹黑窗口
+        try:
+            _job = _ensure_job_object()
+            if _job:
+                ctypes.windll.kernel32.AssignProcessToJobObject(_job, int(p._handle))
+        except Exception:
+            pass
 
         last_alive = {"t": time.time()}
 
@@ -442,11 +664,19 @@ def _run_colorize_job(cmd, on_line=None, timeout=COLORIZE_IDLE_TIMEOUT_SEC,
                 pass
 
         def _purge_comfy():
-            """杀掉子进程后必须清空 ComfyUI 队列。
+            """取消/超时后清空 ComfyUI 队列——**只有 purge=True 才做**。
 
-            子进程死了不影响 ComfyUI：已经提交的任务会继续跑（13GB 模型、几十秒
-            一页），新任务还得排在它后面。用户看到的是「我取消了，显卡还在转」。
+            为什么要清理：子进程死了不影响 ComfyUI，已经提交的任务会继续跑
+            （13GB 模型、几十秒一页），用户看到的是「我取消了，显卡还在转」。
+
+            为什么要开关：`/interrupt` 打断的是当前正在跑的任务本身，不分提交者。
+            自检/自动化里顺手清理，等于把机器上别人的实验整页打掉——这条路径已经
+            真的这么干过（ComfyUI 日志 `Global interrupt (no prompt_id specified)`）。
             """
+            if not purge:
+                print("[SKIP purge] 本次调用未显式开启 purge，保留 ComfyUI 队列",
+                      flush=True)
+                return
             try:
                 import core as _core
                 _core.clear_comfy_queue()
@@ -462,7 +692,7 @@ def _run_colorize_job(cmd, on_line=None, timeout=COLORIZE_IDLE_TIMEOUT_SEC,
                     _kill()
                     _purge_comfy()
                     return
-                if time.time() - last_alive["t"] > timeout:
+                if timeout and time.time() - last_alive["t"] > timeout:
                     timed_out.set()
                     _kill()
                     _purge_comfy()
@@ -998,7 +1228,7 @@ def sanitize_dirname(name):
     return name[:MAX_NAME_LEN] if name else "comic"
 
 
-def _resolve_out_dir(out_root, final_name):
+def _resolve_out_dir(out_root, final_name, url=None):
     """同名不同书防护，返回 (目录名, 是否改名)。
 
     目标目录已存在、且它 .done 里记录的标题与本次不同 → 认定是**另一部**漫画
@@ -1013,9 +1243,18 @@ def _resolve_out_dir(out_root, final_name):
         return final_name, False
     try:
         with open(os.path.join(cand, ".done"), "r", encoding="utf-8") as f:
-            prev = (json.load(f) or {}).get("name", "") or ""
+            info = json.load(f) or {}
+        prev = info.get("name", "") or ""
+        prev_url = info.get("url", "") or ""
     except Exception:
         return final_name, False
+    # 标题相同但来源网址不同：是另一集/另一本，不能当成「已下载」跳过
+    prev_key = info.get("url_key") or _url_key(prev_url)
+    if url and prev_key and _url_key(url) != prev_key:
+        n = 2
+        while os.path.isdir(os.path.join(out_root, "%s (%d)" % (final_name, n))):
+            n += 1
+        return "%s (%d)" % (final_name, n), True
     if not prev or prev == final_name:
         return final_name, False
     n = 2
@@ -1462,17 +1701,61 @@ def _sorted_images(out_dir):
 
 
 def make_pdf(out_dir, pdf_path):
-    """把图片打包为PDF
+    """把图片打包为 PDF（逐页流式写入，内存不随页数增长）。
 
-    坑：PIL 的 save_all 需要一次拿到全部页对象，而 convert("RGB") 会立刻把每页
-    解码成裸位图驻留内存——200 页 × 1.4MP 大约 800MB，跟 ComfyUI 抢内存时足以
-    把整机拖进交换区。所以：① 逐页用 with 及时释放文件句柄；② 估算峰值超阈值时
-    记一条告警（不擅自降画质）；③ 无论成败都关掉已解码的页。
+    旧实现用 PIL 的 save_all：必须把所有页同时解码成 RGB 位图。现在成品是 2x
+    （2112x3056），200 页 ≈ 3.8GB，跟 ComfyUI 抢内存时直接把机器拖进交换区。
+    PyMuPDF 的 insert_image 按文件流式嵌入，峰值只跟单页有关；没有 PyMuPDF
+    时退回旧实现并保留内存告警。
     """
+    imgs = _sorted_images(out_dir)
+    if not imgs:
+        return None
+    try:
+        try:
+            import pymupdf as fitz
+        except Exception:
+            import fitz
+    except Exception:
+        return _make_pdf_pil(out_dir, pdf_path, imgs)
+    doc = None
+    try:
+        doc = fitz.open()
+        # 300 DPI：2x 成品（2112x3056）落在 7.0x10.2 英寸，接近 B5 漫画开本。
+        # 旧实现用 100 DPI，同样一张图会变成 21x30 英寸的海报页，打印和阅读器
+        # 的「适应页面」都会显得别扭。
+        dpi = 300.0
+        for f in imgs:
+            path = os.path.join(out_dir, f)
+            try:
+                with Image.open(path) as im:
+                    w, h = im.size
+                page = doc.new_page(width=w * 72.0 / dpi, height=h * 72.0 / dpi)
+                page.insert_image(page.rect, filename=path)
+            except Exception as e:
+                # 单页坏图不能让整本 PDF 失败：跳过并明确报出是哪一页
+                print(f"PDF 跳过坏页 {f}: {e}")
+        if doc.page_count == 0:
+            print("PDF打包失败：所有页都无法读取")
+            return None
+        doc.save(pdf_path, deflate=True, garbage=3)
+        return pdf_path
+    except Exception as e:
+        print(f"PDF打包失败: {e}")
+        return None
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+
+def _make_pdf_pil(out_dir, pdf_path, imgs=None):
+    """旧实现：没有 PyMuPDF 时的兜底（内存随页数线性增长，超过 800MB 会告警）。"""
     images = []
     try:
-        from PIL import Image
-        imgs = _sorted_images(out_dir)
+        imgs = imgs or _sorted_images(out_dir)
         if not imgs:
             return None
         est_mb = 0.0
@@ -1485,13 +1768,12 @@ def make_pdf(out_dir, pdf_path):
         if est_mb > 800:
             print(f"PDF打包：{len(images)} 页预计占用 {est_mb:.0f}MB 内存，"
                   f"若机器同时在跑补色可能变慢")
-        images[0].save(pdf_path, save_all=True, append_images=images[1:], resolution=100)
+        images[0].save(pdf_path, save_all=True, append_images=images[1:], resolution=300)
         return pdf_path
     except Exception as e:
         print(f"PDF打包失败: {e}")
         return None
     finally:
-        # 显式释放：save_all 期间这些位图全都活着，函数返回后靠 GC 回收太晚
         for im in images:
             try:
                 im.close()
@@ -1501,30 +1783,18 @@ def make_pdf(out_dir, pdf_path):
 
 
 def make_html(out_dir, html_path):
-    """生成单文件HTML阅读器（图片base64内嵌，传到手机直接看）"""
+    """生成单文件 HTML 阅读器（封面 + 原文/仅上色/写实三版本切换）。
+
+    为什么搬走：这套阅读器已经从「把图竖排 base64 拼进去」长成「封面 + 版本
+    切换 + 翻页 + 缩略图条 + 键盘操作 + 超限降级」，留在 GUI 里既没法脱离 Tk
+    单测，也压不进这个文件。实现见 html_reader.py。
+
+    签名保持不变：_PACK_MAP["HTML"]、_rebuild_existing_archives（补色后刷新已有
+    打包）都按 (out_dir, html_path) 调用，改签名等于把这两处一起改坏。
+    """
     try:
-        import html as _html
-        import base64
-        imgs = _sorted_images(out_dir)
-        if not imgs:
-            return None
-        title = os.path.basename(os.path.abspath(out_dir)) or "漫画阅读"
-        html = ["<!DOCTYPE html><html><head><meta charset='utf-8'>",
-                f"<title>{_html.escape(title)}</title><style>",
-                "body{background:#1a1a1a;margin:0;padding:20px;text-align:center}",
-                "img{max-width:100%;margin:10px 0;box-shadow:0 0 20px #000}",
-                "</style></head><body>"]
-        for f in imgs:
-            fpath = os.path.join(out_dir, f)
-            with open(fpath, "rb") as img_f:
-                b64 = base64.b64encode(img_f.read()).decode("ascii")
-            ext = os.path.splitext(f)[1].lower().lstrip(".")
-            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-            html.append(f'<img src="data:{mime};base64,{b64}" loading="lazy">')
-        html.append("</body></html>")
-        with open(html_path, "w", encoding="utf-8") as fp:
-            fp.write("\n".join(html))
-        return html_path
+        import html_reader
+        return html_reader.write_reader(out_dir, html_path)
     except Exception as e:
         print(f"HTML生成失败: {e}")
         return None
@@ -1615,6 +1885,45 @@ def count_done_pages(out_dir):
                     if re.fullmatch(r"\d{4,}\.(png|jpg|jpeg|webp)", f.lower())])
     except Exception:
         return 0
+
+
+VERSION_KEEP_COPIES = 3        # _versions 里每个阶段一份：original/color/real
+AVG_PAGE_BYTES_FALLBACK = 2 * 1024 * 1024   # 目录里还没有页时的兜底估值
+
+
+def fmt_bytes(n):
+    """字节 -> 人话（给界面上的体积提示用）"""
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f%s" % (n, unit)) if unit == "B" else ("%.1f%s" % (n, unit))
+        n /= 1024.0
+    return "-"
+
+
+def estimate_versions_bytes(manga_dir):
+    """估算「留存三版本」会额外占用多少字节：页数 × 3 × 平均页大小。
+
+    为什么要给用户这个数：版本留存是默认开启的，一本 200 页的书要多占
+    0.8–1.2GB，500 本库就是几百 GB；管理窗口右侧有「清理版本缓存」入口。
+    用户看不见这笔成本时，磁盘吃满的表现是「下载莫名中止」（abort 分支不写
+    .done），跟版本留存完全看不出关联，极难排查。
+
+    平均页大小取目录里**已有页**的均值；一页都没有（刚建的目录）按 2MB 兜底。
+    """
+    try:
+        names = [n for n in os.listdir(manga_dir)
+                 if n.lower().endswith(IMAGE_EXTS)
+                 and os.path.isfile(os.path.join(manga_dir, n))]
+        sizes = [os.path.getsize(os.path.join(manga_dir, n)) for n in names]
+    except OSError:
+        names, sizes = [], []
+    avg = (sum(sizes) / float(len(sizes))) if sizes else float(AVG_PAGE_BYTES_FALLBACK)
+    pages = count_done_pages(manga_dir) or len(names)
+    return int(pages * VERSION_KEEP_COPIES * avg)
 
 
 
@@ -1817,6 +2126,36 @@ def _cfg_regex(cfg, key):
         return re.compile(pat, re.I)
     except re.error:
         return None
+
+
+def resolve_reader_list(page_url, session):
+    """目录页 -> (标题, [(章节名, 阅读链接)])；单集/解析失败返回 ("", [])。"""
+    try:
+        resp = session.get(page_url, timeout=HTTP_TIMEOUT)
+        resp.raise_for_status()
+    except Exception:
+        return "", []
+    html = resp.text
+    mt = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    title = clean_title(mt.group(1)) if mt else ""
+    out, seen = [], set()
+    for m in re.finditer(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html, re.I | re.S):
+        href = m.group(1).strip()
+        if "img.xiaoxiaocomic.top" not in href and "?ur=" not in href:
+            continue
+        if href.startswith("//"):
+            href = "http:" + href
+        if not href.startswith("http"):
+            continue
+        text = html_mod.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        if not text or text in ("下一话", "上一话", "下一頁", "上一頁", "首页", "首頁", "目录", "目錄"):
+            continue
+        key = _url_key(href)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((text, href))
+    return title, out
 
 
 def resolve_reader_cfg(cfg, page_url, session):
@@ -2077,13 +2416,37 @@ def _manager_is_manga(d):
     return False
 
 
+def _manager_badges(manga_dir):
+    """列表徽标：是否下完、是否上过色、是否写过实。
+
+    只读盘上的事实，不猜：.done = 下载完成；_versions/color|real 里有图 = 处理过。
+    """
+    done = os.path.isfile(os.path.join(manga_dir, ".done"))
+
+    def _has(stage):
+        p = os.path.join(manga_dir, "_versions", stage)
+        if not os.path.isdir(p):
+            return False
+        try:
+            return any(n.lower().endswith(IMAGE_EXTS) for n in os.listdir(p))
+        except OSError:
+            return False
+
+    b = ["✓" if done else "…"]
+    if _has("color"):
+        b.append("色")
+    if _has("real"):
+        b.append("实")
+    return "".join(b)
+
+
 def _manager_list_title(manga_dir):
-    """N7：列表标题（页数 + 坏页数）"""
+    """N7：列表标题（页数 + 坏页数 + 下载/处理徽标）"""
     pages = count_done_pages(manga_dir)
     bad = len(_load_badpages(manga_dir))
-    if bad:
-        return "%s (%d页, 坏%d)" % (os.path.basename(manga_dir.rstrip("/\\")), pages, bad)
-    return "%s (%d页)" % (os.path.basename(manga_dir.rstrip("/\\")), pages)
+    name = os.path.basename(manga_dir.rstrip("/\\"))
+    tail = "%d页, 坏%d" % (pages, bad) if bad else "%d页" % pages
+    return "%s (%s) %s" % (name, tail, _manager_badges(manga_dir))
 
 
 def _manager_manga_info(manga_dir):
@@ -2105,8 +2468,9 @@ def _manager_manga_info(manga_dir):
         mt = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(manga_dir)))
     except OSError:
         mt = "-"
-    return "页数 %d ｜ 文件 %d ｜ 坏页 %d ｜ 大小 %.1fMB ｜ 更新 %s" % (
-        pages, total, bad, size / 1048576.0, mt)
+    return "页数 %d ｜ 文件 %d ｜ 坏页 %d ｜ 大小 %.1fMB ｜ 更新 %s ｜ 留存三版本额外约 %s" % (
+        pages, total, bad, size / 1048576.0, mt,
+        fmt_bytes(estimate_versions_bytes(manga_dir)))
 
 
 def _manager_first_image(manga_dir):
@@ -2464,6 +2828,28 @@ class FlowRow(tk.Frame):
                 pass
 
 
+def _find_existing_source(out_root, page_url):
+    """按 metadata.source 找已下载过的目录，避免同一 URL 因译名变化重复建目录。"""
+    key = str(page_url or "").rstrip("/")
+    try:
+        for d in os.listdir(out_root):
+            b = os.path.join(out_root, d)
+            if not os.path.isdir(b) or d.startswith("_"):
+                continue
+            mp = os.path.join(b, "metadata.json")
+            if not os.path.isfile(mp):
+                continue
+            try:
+                m = json.load(open(mp, encoding="utf-8"))
+            except Exception:
+                continue
+            if str(m.get("source") or "").rstrip("/") == key:
+                return b
+    except OSError:
+        pass
+    return None
+
+
 class ComicDownloaderApp:
     def __init__(self, root):
         self.root = root
@@ -2760,12 +3146,16 @@ class ComicDownloaderApp:
                                 wrap="word", undo=True, padx=10, pady=7,
                                 selectbackground=COLOR_PRIMARY_DARK, selectforeground="white")
         self.url_text.grid(row=0, column=0, sticky="ew")
-        self._url_placeholder = "每行一个漫画链接，批量下载..."
+        self._url_placeholder = "每行一个链接；多集可写「链接 | 章节名」，如 https://… | 海贼王 第1090话"
         self._url_has_placeholder = False
         self._ensure_url_placeholder()
         self.url_text.bind("<FocusIn>", self._url_focus_in)
         self.url_text.bind("<FocusOut>", self._url_focus_out)
         self._btn(url_row, "粘贴", self._paste_url).grid(row=0, column=1, padx=(8, 0), sticky="ne")
+        self._btn(url_row, "导入TXT", self._import_txt).grid(row=0, column=2, padx=(6, 0), sticky="ne")
+        if _DND_OK:
+            self.url_text.drop_target_register(DND_FILES)
+            self.url_text.dnd_bind("<<Drop>>", self._on_drop_files)
 
         # 保存位置
         dir_row = tk.Frame(body, bg=COLOR_CARD)
@@ -2780,6 +3170,7 @@ class ComicDownloaderApp:
                                   selectbackground=COLOR_PRIMARY_DARK, selectforeground="white")
         self.dir_entry.grid(row=0, column=1, sticky="ew", ipady=5)
         self._btn(dir_row, "浏览…", self._choose_dir).grid(row=0, column=2, padx=(8, 0))
+        self._btn(dir_row, "打开", self._open_out_root).grid(row=0, column=3, padx=(6, 0))
 
         # 选项行：自动折行，窄窗口下不会把「高级选项」挤出屏幕
         opt_row = self._flow_row(body, 2, gap=12, pady=(10, 0))
@@ -2789,6 +3180,8 @@ class ComicDownloaderApp:
         self.pack_format_var = tk.StringVar(value="CBZ")
         # 打包格式只有一个控件：历史上并排放过「打包CBZ」复选框，值传进
         # _download_one 的 cbz 参数却从没被读过，勾不勾都不影响打包——假控件已删。
+        self.expand_all_var = tk.BooleanVar(value=True)
+        opt_row.add(self._chk(opt_row, "目录页多集全下", self.expand_all_var), 0)
         opt_row.add(ttk.Combobox(opt_row, textvariable=self.pack_format_var,
                                  values=["不打包", "CBZ", "PDF", "HTML"],
                                  state="readonly", width=8, font=(FONT, 9),
@@ -2907,7 +3300,9 @@ class ComicDownloaderApp:
             r1, textvariable=self.colorize_realistic_preset_var,
             values=list(COLORIZE_REALISTIC_PRESETS), state="readonly",
             width=9, font=(FONT, 9), style="Dark.TCombobox")
-        r1.add(self.colorize_realistic_box, 0)
+        # 这个下拉只对 Qwen 回退链路生效；默认引擎 Krea2 的工作流参数是固定的，
+        # 放在界面上等于假控件。控件对象保留（_sync_realistic_preset 仍会 configure），
+        # 只是不放进布局。
 
         r1.add(self._tag(r1, "超分"), 14)
         self.colorize_upscale_var = tk.StringVar(value=COLORIZE_UPSCALE_DEFAULT)
@@ -2919,6 +3314,14 @@ class ComicDownloaderApp:
 
         self.colorize_auto_shutdown_var = tk.BooleanVar(value=True)
         r1.add(self._chk(r1, "完成后自动关 ComfyUI", self.colorize_auto_shutdown_var), 16)
+        # 三版本留存的开关：默认开（HTML 阅读器的三版本全靠它落盘），但必须让用户
+        # 能关——一本 200 页的书多占 0.8–1.2GB；管理窗口有「清理版本缓存」入口。
+        self.keep_versions_var = tk.BooleanVar(value=True)
+        r1.add(self._chk(r1, "留存三版本（约 +3×页大小）", self.keep_versions_var), 16)
+        # v2 管线：文字区域涂绿补全后再写实，解决文字压画面/窄气泡的残字与白边。
+        # 默认开；关掉就是旧路径（只上色+写实+超分，不补全）。
+        # v2 是唯一管线：不再提供开关（保留变量供设置/命令接线，恒为 True）
+        self.pipeline_v2_var = tk.BooleanVar(value=True)
         _sync_realistic_preset()
 
         r2 = self._flow_row(body, 1, gap=10, pady=(9, 0))
@@ -2944,23 +3347,10 @@ class ComicDownloaderApp:
                                             selectbackground=COLOR_PRIMARY_DARK,
                                             selectforeground="white")
         r2.add(self.colorize_seed_entry, 0)
-        r2.add(self._tag(r2, "分辨率"), 12)
+        # 分辨率控件已移除：工作网格固定，用户选别的尺寸只会多一次重采样。
+        # var 保留（始终为「原生」），保存/加载/下发的接线不用动。
         self.colorize_res_var = tk.StringVar(value=COLORIZE_RES_DEFAULT)
-        r2.add(ttk.Combobox(r2, textvariable=self.colorize_res_var,
-                            values=list(COLORIZE_RES_OPTIONS),
-                            state="readonly", width=8, font=(FONT, 9),
-                            style="Dark.TCombobox"), 0)
 
-        # 线条增强：补色重绘会吃掉网点与线条锐度（实测加步数无效），这里按原图回注
-        # 墨迹细节；彩色页会略微变浑，所以默认关。
-        r2.add(self._tag(r2, "线条增强"), 14)
-        self.colorize_inject_var = tk.StringVar(value=COLORIZE_INJECT_DEFAULT)
-        r2.add(ttk.Combobox(r2, textvariable=self.colorize_inject_var,
-                            values=list(COLORIZE_INJECT_LABELS), state="readonly",
-                            width=7, font=(FONT, 9),
-                            style="Dark.TCombobox"), 0)
-        r2.add(tk.Label(r2, text="开启后按原图回注线条细节，彩色页建议关闭",
-                        font=(FONT, 8), bg=COLOR_CARD, fg=COLOR_MUTED), 8)
 
     def _build_card_status(self, panel, row):
         body, _head = self._card(panel, row, "任务总览", "实时状态与运行日志", expand=True)
@@ -2977,7 +3367,10 @@ class ComicDownloaderApp:
         self.status_label = tk.Label(surface, text="就绪", font=(FONT, 11),
                                      bg=COLOR_SURFACE, fg=COLOR_TEXT, anchor="w")
         self.status_label.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 7))
-        self.progress = ttk.Progressbar(surface, mode="indeterminate")
+        # 初始用 determinate/0：indeterminate 未 start 时 Tk 会画一小段色块，
+        # 空闲状态看起来像「卡住的进度」。运行时再切回 indeterminate。
+        self.progress = ttk.Progressbar(surface, mode="determinate",
+                                        maximum=100, value=0)
         self.progress.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
         # P2-16：翻译额度常驻显示（剩余字符/未知）
         meta = FlowRow(surface, bg=COLOR_SURFACE, gap=18, vgap=2)
@@ -3208,9 +3601,21 @@ class ComicDownloaderApp:
         # V3.6.0：恢复自动补色设置
         if s.get("colorize") is not None:
             self.colorize_var.set(bool(s["colorize"]))
+        if s.get("keep_versions") is not None:
+            self.keep_versions_var.set(bool(s["keep_versions"]))
+        self.pipeline_v2_var.set(True)   # 唯一管线，忽略旧配置里的关闭状态
+        if s.get("expand_all") is not None:
+            self.expand_all_var.set(bool(s["expand_all"]))
         if s.get("colorize_steps") is not None:
             try:
-                self.colorize_steps_var.set(str(int(s["colorize_steps"])))
+                _st = int(s["colorize_steps"])
+                # 旧默认 20 步 → 新默认 10 步的一次性迁移：只迁移「仍是旧默认值
+                # 且从未标记过」的配置；用户后来主动设 20 会被标记保留，不再改。
+                # 20 = 旧默认，10 = 曾经的提速默认（实测会让写实小脸崩），
+                # 两者都迁回当前默认 12；用户之后主动改的值会被标记保留。
+                if _st in (20, 10) and not s.get("steps_migrated_10"):
+                    _st = MANGANINJA_DEFAULT_STEPS
+                self.colorize_steps_var.set(str(_st))
             except Exception:
                 pass
         if s.get("colorize_seed") is not None:
@@ -3235,10 +3640,6 @@ class ComicDownloaderApp:
         _up = str(s.get("colorize_upscale") or "").strip()
         if _up in COLORIZE_UPSCALE_LABELS:
             self.colorize_upscale_var.set(_up)
-        # 线条增强（旧配置没有，按默认关）
-        _inj = str(s.get("colorize_inject") or "").strip()
-        if _inj in COLORIZE_INJECT_LABELS:
-            self.colorize_inject_var.set(_inj)
         try:
             self._sync_upscale_state()
         except Exception:
@@ -3247,6 +3648,59 @@ class ComicDownloaderApp:
             self.colorize_auto_shutdown_var.set(bool(s["colorize_auto_shutdown"]))
         if self._get_url_text():
             self.url_text.focus_set()
+
+    def _import_txt(self):
+        """选择 .txt，自动从内容里提取所有链接。"""
+        path = filedialog.askopenfilename(
+            title="选择含链接的文本文件",
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
+        if path:
+            self._load_txt_into_url(path)
+
+    def _on_drop_files(self, event):
+        """拖入 .txt：读取并提取链接。"""
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except Exception:
+            paths = [str(event.data).strip("{}")]
+        txts = [p for p in paths if str(p).lower().endswith(".txt")]
+        if not txts:
+            messagebox.showinfo("提示", "请拖入 .txt 文本文件（不是图片/文件夹）")
+            return "break"
+        for i, p in enumerate(txts):
+            # 第一个文件替换输入框（拖入 = 开始新一批），后续文件追加
+            self._load_txt_into_url(p, append=(i > 0))
+        return "break"
+
+    def _load_txt_into_url(self, path, append=False):
+        raw = None
+        for enc in ("utf-8-sig", "utf-8", "gbk", "utf-16"):
+            try:
+                with open(path, "r", encoding=enc) as f:
+                    raw = f.read()
+                break
+            except Exception:
+                continue
+        if raw is None:
+            messagebox.showwarning("读取失败", "无法识别文件编码：%s" % path)
+            return
+        urls, cands, invalid, dup = extract_urls_report(raw)
+        if not urls:
+            messagebox.showinfo(
+                "提示", "文件里没有识别到有效链接：%s\n（候选 %d，无效 %d，重复 %d）"
+                % (os.path.basename(path), cands, invalid, dup))
+            return
+        if not append or not self._get_url_text():
+            self.url_text.delete("1.0", "end")
+            self._url_has_placeholder = False
+        existing = set(extract_urls(self._get_url_text()))
+        new = [u for u in urls if u not in existing]
+        if new:
+            if self._get_url_text():
+                self.url_text.insert("end", "\n")
+            self.url_text.insert("end", "\n".join(new))
+        self._emit("log", "[导入] %s：候选 %d，有效 %d，无效 %d，重复 %d，新增 %d"
+                   % (os.path.basename(path), cands, len(urls), invalid, dup, len(new)), COLOR_PRIMARY)
 
     def _get_url_text(self):
         # P2-31：占位提示文本不视为真实输入
@@ -3477,9 +3931,14 @@ class ComicDownloaderApp:
             messagebox.showwarning("提示", "已有下载任务正在进行，请先等待完成或取消")
             return
         raw = self._get_url_text()
-        urls = [u.strip() for u in raw.splitlines() if u.strip()]
+        # 支持直接粘贴一整段聊天记录：自动抽出其中所有 http/https 链接
+        urls, overrides = parse_url_items(raw)
+        # 展开要发网络请求，必须放 worker 线程；这里只拍开关快照
+        self._expand_all = bool(getattr(self, "expand_all_var", None) is not None
+                                and self.expand_all_var.get())
+        self._url_overrides = overrides
         if not urls:
-            messagebox.showwarning("提示", "请先输入漫画链接（每行一个）")
+            messagebox.showwarning("提示", "没有识别到链接。可以直接粘贴含链接的聊天文本，会自动提取。")
             return
         bad = [u for u in urls if not (u.startswith("http://") or u.startswith("https://"))]
         if bad:
@@ -3534,11 +3993,13 @@ class ComicDownloaderApp:
             "seed": _cz_seed,
             "up_mode": _cz_up_mode,
             "up_factor": _cz_up_factor,
-            "resolution": (self.colorize_res_var.get().strip() or COLORIZE_RES_DEFAULT),
             "preset": self.colorize_realistic_preset_var.get().strip(),
-            "inject": self.colorize_inject_var.get().strip(),
             "auto_close": bool(self.colorize_auto_shutdown_var.get()),
             "pack_fmt": self.pack_format_var.get(),
+            # 三版本留存：主线程拍快照，worker 只读 cz，不碰 Tk 变量
+            "keep_versions": bool(self.keep_versions_var.get()),
+            "pipeline_v2": bool(self.pipeline_v2_var.get()),
+            "expand_all": bool(self.expand_all_var.get()),
         }
 
         # 记住本次使用的链接/目录/各优化项（配置持久化）
@@ -3558,13 +4019,15 @@ class ComicDownloaderApp:
             # V3.6.0：自动补色设置持久化
             "colorize": bool(self.colorize_var.get()),
             "colorize_steps": _cz_steps,
+            "steps_migrated_10": True,
             "colorize_seed": _cz_seed,
             "colorize_res": self.colorize_res_var.get().strip() or COLORIZE_RES_DEFAULT,
             "colorize_realistic": bool(self.colorize_realistic_var.get()),
             "colorize_realistic_preset": self.colorize_realistic_preset_var.get().strip(),
             "colorize_upscale": self.colorize_upscale_var.get().strip(),
-            "colorize_inject": self.colorize_inject_var.get().strip(),
             "colorize_auto_shutdown": bool(self.colorize_auto_shutdown_var.get()),
+            "keep_versions": bool(self.keep_versions_var.get()),
+            "pipeline_v2": bool(self.pipeline_v2_var.get()),
         }
         # 窗口几何顺手带上：save_settings 是整文件覆盖，漏了它就会被抹掉；
         # 最大化/最小化时不记（记下来的尺寸没有意义）
@@ -3672,6 +4135,89 @@ class ComicDownloaderApp:
             self.pause_btn.configure(text="继续")
             self._set_status("已暂停（点「继续」恢复）", COLOR_WARN)
 
+    def _colorize_one_book(self, name, out_dir, out_root, cz, idx, total):
+        """对单本执行补色/写实/超分并重打包（由补色消费线程调用）。"""
+        # V3.6.0：下载成功且启用自动补色 → 调用 MangaNinja 本地上色闭环
+        self._emit("log", f"[补色] {name or '未知漫画'}：开始自动补色…", COLOR_PRIMARY)
+        # 与「管理窗口 → 补色」共用同一套构造与执行（_build_colorize_cmd /
+        # _run_colorize_job）：参数口径只有一处，不会再出现两边漂移。
+        cmd = _build_colorize_cmd(
+            out_dir,
+            style=cz.get("style", "manga"),
+            steps=cz.get("steps", MANGANINJA_DEFAULT_STEPS),
+            seed=cz.get("seed", MANGANINJA_DEFAULT_SEED),
+            up_mode=cz.get("up_mode"),
+            up_factor=cz.get("up_factor", 1),
+            realistic_preset=cz.get("preset", ""),
+            keep_versions=bool(cz.get("keep_versions", True)),
+            pipeline_v2=bool(cz.get("pipeline_v2", True)))
+        # 不传 --auto-shutdown：子进程退出就杀实例会导致每部漫画都冷启动
+        # 一次（60~90s + 模型重载）。关闭时机统一交给 GUI 这个长驻进程。
+        # 补色进度行不进日志：它每页一条，堆在日志里会把真正的报错
+        # 冲掉；它的用途是驱动状态卡的确定进度条 + ETA。
+        def _cz_line(s, _idx=idx, _name=name):
+            pg = _parse_cz_progress(s)
+            if pg:
+                st, done, tot, eta = pg
+                frac = ((_idx - 1) + (done / float(tot) if tot else 0.0)) / total
+                prefix = {"color": "[上色]", "real": "[写实]", "up": "[超分]"}.get(st, "[补色]")
+                self._emit("progress_value",
+                           (frac, f"{prefix} %s %s" % (
+                               _name or "当前", _cz_progress_text(st, done, tot, eta))))
+                return
+            # 根据内容判断阶段前缀
+            prefix = "[补色]"
+            if "color_" in s or "stage_color" in s:
+                prefix = "[上色]"
+            elif "real_" in s or "stage_real" in s:
+                prefix = "[写实]"
+            elif "up_" in s or "stage_up" in s:
+                prefix = "[超分]"
+            self._emit("log", f"{prefix} {s}", COLOR_SUBTLE)
+
+        job = _run_colorize_job(
+            cmd, on_line=_cz_line,
+            should_stop=self.stop_flag.is_set,
+            # 用户点了「取消」：这是我们自己刚提交的任务，必须打断，
+            # 否则取消只是界面动作，显卡还在转（见 _run_colorize_job）
+            purge=True)
+        cz_rc = job["rc"]
+        cz_n, cz_fail = job["ok_pages"], job["fail_pages"]
+        cz_skip, cz_el = job["skip_pages"], job["elapsed"]
+        if job["cancelled"]:
+            self._emit("log", f"[补色] {name or '未知漫画'}：已按取消请求终止补色"
+                              f"（已完成的页保留，重跑会跳过）", COLOR_WARN)
+        elif job["timed_out"]:
+            self._emit("log",
+                       f"[补色] 超过 {COLORIZE_IDLE_TIMEOUT_SEC}s 无任何输出，"
+                       f"判定卡死并已终止",
+                       COLOR_ERROR)
+
+        # 退出码语义：0 全成功 / 2 有失败页 / 其他 致命错误
+        if cz_rc == 0 and cz_fail == 0:
+            self._emit("log",
+                       f"[补色] {name or '未知漫画'}：完成 {cz_n} 张"
+                       + (f"，跳过已上色 {cz_skip} 张" if cz_skip else "")
+                       + f"，耗时 {cz_el:.0f} 秒",
+                       COLOR_SUCCESS)
+            _repack_ok = self._repack_after_colorize(
+                out_dir, out_root, name, fmt=cz.get("pack_fmt"))
+        elif cz_rc == 2 or cz_fail > 0:
+            self._emit("log",
+                       f"[补色] {name or '未知漫画'}：部分完成 成功 {cz_n} 张 / 失败 {cz_fail} 张"
+                       f"（失败页保持黑白，可重新点开始续补）",
+                       COLOR_WARN)
+            if cz_n > 0:
+                self._repack_after_colorize(
+                    out_dir, out_root, name, fmt=cz.get("pack_fmt"))
+        else:
+            # 失败时把后端最后几条报错带出来，否则只有一句退出码
+            _tail = "；".join(job["errors"][-2:]) if job["errors"] else ""
+            self._emit("log",
+                       f"[补色] {name or '未知漫画'}：失败 - 退出码 {cz_rc}"
+                       + (f"（{_tail}）" if _tail else ""),
+                       COLOR_ERROR)
+
     def _download_worker(self, urls, out_root, translate, concurrency,
                          speed_limit, proxy, cz_cfg=None):
         # cz_cfg 是 start_download 在主线程拍下的补色参数快照。这里**不再读任何
@@ -3686,6 +4232,20 @@ class ComicDownloaderApp:
         })
         if proxy:
             session.proxies = {"http": proxy, "https": proxy}
+        orig_count = len(urls)
+        # 目录页多集展开：网络请求放在 worker 线程，UI 不会假死
+        if getattr(self, "_expand_all", False):
+            self._emit("log", "[目录页] 正在解析章节列表…", COLOR_SUBTLE)
+            new_urls, extra = self._expand_catalog_urls(urls, translate)
+            if len(new_urls) > len(urls):
+                urls = new_urls
+                ov = dict(getattr(self, "_url_overrides", {}) or {})
+                ov.update(extra)
+                self._url_overrides = ov
+                self._emit("log", "[目录页] 展开为 %d 集（原 %d 条链接）"
+                           % (len(urls), orig_count), COLOR_PRIMARY)
+                self._emit("count", "共 %d 集，准备中…" % len(urls))
+            session.headers["Referer"] = urls[0] if urls else ""
         total = len(urls)
         ok_all, fail_all = 0, 0
         cancel_all = 0
@@ -3696,16 +4256,74 @@ class ComicDownloaderApp:
         q = _translate_quota_left
         self._emit("quota", f"翻译额度：{q} 字符剩余" if q is not None else "翻译额度：未知")
         try:
-            # 预热 ComfyUI：放在 worker 线程里，避免冷启动期间界面假死
+            # 补色消费线程：下载完一本就入队，下载线程继续下一本，互不阻塞
+            cz_queue = None
+            cz_thread = None
+            queued = set()
             if cz.get("enabled"):
-                self._emit("log", "[补色] 预热 ComfyUI…", COLOR_PRIMARY)
+                import queue as _queue
+                cz_queue = _queue.Queue()
+
+                def _cz_consumer():
+                    self._emit("log", "[补色] 消费线程已启动", COLOR_SUBTLE)
+                    try:
+                        # 不在这里预热 ComfyUI：检测阶段先跑完，再由 batch 启动，
+                        # 避免 8.8GB TE 加载和 ONNX 检测抢 CPU/内存导致检测卡死。
+                        while True:
+                            item = cz_queue.get()
+                            if item is None:
+                                break
+                            if self.stop_flag.is_set():
+                                continue
+                            n, d, i = item
+                            try:
+                                self._colorize_one_book(n, d, out_root, cz, i, total)
+                            except Exception as e:
+                                self._emit("log", f"[补色] {n or '未知'} 处理异常：{e}", COLOR_ERROR)
+                    except Exception as e:
+                        self._emit("log", f"[补色] 消费线程退出：{e}", COLOR_ERROR)
+
+                cz_thread = threading.Thread(target=_cz_consumer, daemon=True)
+                cz_thread.start()
+                # 先把已下载完、但还没有写实版的书入队：
+                # 否则续跑时下载线程卡在第一本未完成的书上，补色会一直空等
+                queued = set()
                 try:
-                    import core
-                    core.ensure_comfyui()
-                    self._emit("log", "[补色] ComfyUI 已就绪", COLOR_SUCCESS)
+                    def _book_sig(b):
+                        try:
+                            imgs = sorted(f for f in os.listdir(b)
+                                          if f.lower().endswith(IMAGE_EXTS))
+                            if not imgs:
+                                return None
+                            return (len(imgs), os.path.getsize(os.path.join(b, imgs[0])))
+                        except OSError:
+                            return None
+
+                    groups = {}
+                    for d in sorted(os.listdir(out_root)):
+                        b = os.path.join(out_root, d)
+                        if not (os.path.isdir(b) and os.path.isfile(os.path.join(b, ".done"))
+                                and not os.path.isdir(os.path.join(b, "_versions", "real"))):
+                            continue
+                        groups.setdefault(_book_sig(b), []).append(b)
+                    skipped = 0
+                    for sig, books in groups.items():
+                        if not sig:
+                            continue
+                        # 同一本被译成两个目录名时，只处理页数最多/体积最大的一份
+                        keep = max(books, key=lambda x: sum(
+                            os.path.getsize(os.path.join(x, f))
+                            for f in os.listdir(x) if f.lower().endswith(IMAGE_EXTS)))
+                        skipped += len(books) - 1
+                        cz_queue.put((os.path.basename(keep), keep, 1))
+                        queued.add(keep)
+                    if skipped:
+                        self._emit("log", "[补色] 跳过 %d 本重复目录" % skipped, COLOR_WARN)
+                    if queued:
+                        self._emit("log", "[补色] 待处理 %d 本（已下载未写实），先入队"
+                                   % len(queued), COLOR_PRIMARY)
                 except Exception as e:
-                    # 预热失败不致命：子进程会自己再拉一次，届时错误信息更完整
-                    self._emit("log", f"[补色] ComfyUI 预热失败：{e}", COLOR_ERROR)
+                    self._emit("log", f"[补色] 扫描待处理书目失败：{e}", COLOR_WARN)
             # N4：追更检测开关（由「追更」按钮经 start_download(update_mode=True) 置位）
             update_mode = bool(getattr(self, "_update_mode", False))
             for idx, page_url in enumerate(urls, 1):
@@ -3713,7 +4331,8 @@ class ComicDownloaderApp:
                     break
                 ok, name, saved, failed, out_dir, err = self._download_one(
                     session, page_url, out_root, translate, idx, total,
-                    concurrency, speed_limit, update_mode)
+                    concurrency, speed_limit, update_mode,
+                    (getattr(self, "_url_overrides", {}) or {}).get(page_url, ""))
                 if ok:
                     ok_all += 1
                     self.last_dir = out_dir
@@ -3723,84 +4342,10 @@ class ComicDownloaderApp:
                     fail_all += 1
                     failed_urls.append(page_url)
                 results.append((name, ok, saved, failed, err))
-                # V3.6.0：下载成功且启用自动补色 → 调用 MangaNinja 本地上色闭环
-                if ok and saved > 0 and cz.get("enabled"):
-                    self._emit("log", f"[补色] {name or '未知漫画'}：开始自动补色…", COLOR_PRIMARY)
-                    # 与「管理窗口 → 补色」共用同一套构造与执行（_build_colorize_cmd /
-                    # _run_colorize_job）：参数口径只有一处，不会再出现两边漂移。
-                    cmd = _build_colorize_cmd(
-                        out_dir,
-                        style=cz.get("style", "manga"),
-                        steps=cz.get("steps", MANGANINJA_DEFAULT_STEPS),
-                        seed=cz.get("seed", MANGANINJA_DEFAULT_SEED),
-                        up_mode=cz.get("up_mode"),
-                        up_factor=cz.get("up_factor", 1),
-                        resolution=cz.get("resolution", COLORIZE_RES_DEFAULT),
-                        realistic_preset=cz.get("preset", ""),
-                        inject=cz.get("inject", "关"))
-                    # 不传 --auto-shutdown：子进程退出就杀实例会导致每部漫画都冷启动
-                    # 一次（60~90s + 模型重载）。关闭时机统一交给 GUI 这个长驻进程。
-                    # 补色进度行不进日志：它每页一条，堆在日志里会把真正的报错
-                    # 冲掉；它的用途是驱动状态卡的确定进度条 + ETA。
-                    def _cz_line(s, _idx=idx, _name=name):
-                        pg = _parse_cz_progress(s)
-                        if pg:
-                            st, done, tot, eta = pg
-                            frac = ((_idx - 1) + (done / float(tot) if tot else 0.0)) / total
-                            prefix = {"color": "[上色]", "real": "[写实]", "up": "[超分]"}.get(st, "[补色]")
-                            self._emit("progress_value",
-                                       (frac, f"{prefix} %s %s" % (
-                                           _name or "当前", _cz_progress_text(st, done, tot, eta))))
-                            return
-                        # 根据内容判断阶段前缀
-                        prefix = "[补色]"
-                        if "color_" in s or "stage_color" in s:
-                            prefix = "[上色]"
-                        elif "real_" in s or "stage_real" in s:
-                            prefix = "[写实]"
-                        elif "up_" in s or "stage_up" in s:
-                            prefix = "[超分]"
-                        self._emit("log", f"{prefix} {s}", COLOR_SUBTLE)
-
-                    job = _run_colorize_job(
-                        cmd, on_line=_cz_line,
-                        should_stop=self.stop_flag.is_set)
-                    cz_rc = job["rc"]
-                    cz_n, cz_fail = job["ok_pages"], job["fail_pages"]
-                    cz_skip, cz_el = job["skip_pages"], job["elapsed"]
-                    if job["cancelled"]:
-                        self._emit("log", f"[补色] {name or '未知漫画'}：已按取消请求终止补色"
-                                          f"（已完成的页保留，重跑会跳过）", COLOR_WARN)
-                    elif job["timed_out"]:
-                        self._emit("log",
-                                   f"[补色] 超过 {COLORIZE_IDLE_TIMEOUT_SEC}s 无任何输出，"
-                                   f"判定卡死并已终止",
-                                   COLOR_ERROR)
-
-                    # 退出码语义：0 全成功 / 2 有失败页 / 其他 致命错误
-                    if cz_rc == 0 and cz_fail == 0:
-                        self._emit("log",
-                                   f"[补色] {name or '未知漫画'}：完成 {cz_n} 张"
-                                   + (f"，跳过已上色 {cz_skip} 张" if cz_skip else "")
-                                   + f"，耗时 {cz_el:.0f} 秒",
-                                   COLOR_SUCCESS)
-                        _repack_ok = self._repack_after_colorize(
-                            out_dir, out_root, name, fmt=cz.get("pack_fmt"))
-                    elif cz_rc == 2 or cz_fail > 0:
-                        self._emit("log",
-                                   f"[补色] {name or '未知漫画'}：部分完成 成功 {cz_n} 张 / 失败 {cz_fail} 张"
-                                   f"（失败页保持黑白，可重新点开始续补）",
-                                   COLOR_WARN)
-                        if cz_n > 0:
-                            self._repack_after_colorize(
-                                out_dir, out_root, name, fmt=cz.get("pack_fmt"))
-                    else:
-                        # 失败时把后端最后几条报错带出来，否则只有一句退出码
-                        _tail = "；".join(job["errors"][-2:]) if job["errors"] else ""
-                        self._emit("log",
-                                   f"[补色] {name or '未知漫画'}：失败 - 退出码 {cz_rc}"
-                                   + (f"（{_tail}）" if _tail else ""),
-                                   COLOR_ERROR)
+                if ok and saved > 0 and cz.get("enabled") and out_dir not in queued:
+                    self._emit("log", f"[补色] {name or '未知漫画'}：已加入补色队列", COLOR_SUBTLE)
+                    cz_queue.put((name, out_dir, idx))
+                    queued.add(out_dir)
                 # N6：追加下载历史（时间/链接/结果/耗时/失败页），失败项可重试
                 self._append_history(idx, page_url, ok, err, saved, failed,
                                      batch_start, out_dir or out_root)
@@ -3813,6 +4358,35 @@ class ComicDownloaderApp:
                     self._emit("count",
                                f"进度 {idx}/{total} 部 · 成功 {ok_all} 部"
                                f" · 预计剩余 {int(eta // 60)}分{int(eta % 60)}秒")
+            # 自动重试失败链接：不再依赖用户手点「重试失败」。
+            # 只重试一轮，仍失败的留在按钮里供人工处理。
+            if failed_urls and not self.stop_flag.is_set():
+                self._emit("log", f"[重试] 自动重试 {len(failed_urls)} 个失败链接…", COLOR_WARN)
+                retry_list = list(failed_urls)
+                failed_urls = []
+                for ridx, page_url in enumerate(retry_list, 1):
+                    if self.stop_flag.is_set():
+                        break
+                    ok, name, saved, failed, out_dir, err = self._download_one(
+                        session, page_url, out_root, translate, ridx, len(retry_list),
+                        min(concurrency, 4), speed_limit, update_mode,
+                        (getattr(self, "_url_overrides", {}) or {}).get(page_url, ""))
+                    if ok:
+                        ok_all += 1
+                        fail_all = max(0, fail_all - 1)
+                        self.last_dir = out_dir
+                        if saved > 0 and cz.get("enabled") and out_dir not in queued:
+                            cz_queue.put((name, out_dir, ridx))
+                            queued.add(out_dir)
+                    elif err != "已取消":
+                        fail_all += 1
+                        failed_urls.append(page_url)
+                    results.append((name, ok, saved, failed, err))
+                    self._append_history(ridx, page_url, ok, err, saved, failed,
+                                         batch_start, out_dir or out_root)
+            if cz_queue is not None:
+                cz_queue.put(None)
+                cz_thread.join()
             self._emit("progress_stop", None)
             if self.stop_flag.is_set():
                 self._emit("status", (f"已取消：成功 {ok_all} 部，取消 {cancel_all} 部", COLOR_WARN))
@@ -3866,7 +4440,7 @@ class ComicDownloaderApp:
             self._emit("running", False)
 
     def _download_one(self, session, page_url, out_root, translate, idx, total,
-                      concurrency=4, speed_limit=0.0, update_mode=False):
+                      concurrency=4, speed_limit=0.0, update_mode=False, name_override=""):
         """下载单部漫画，返回 (是否成功, 文件夹名, 成功页数, 失败页数, 目录, 错误)
 
         N4 追更：update_mode=True 时对已 .done 的漫画增量补下新页；
@@ -3879,6 +4453,16 @@ class ComicDownloaderApp:
             run_log.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
         try:
+            # 0. 同一 source 已存在：复用原目录，绝不因译名变化新建重复目录
+            existing = _find_existing_source(out_root, page_url)
+            if existing:
+                ename = os.path.basename(existing)
+                if not update_mode and os.path.isfile(os.path.join(existing, ".done")):
+                    imgs = [f for f in os.listdir(existing)
+                            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+                    return (True, ename, len(imgs), 0, existing, "无更新")
+                if not name_override:
+                    name_override = ename
             # 0. 源连接器（多源架构）：未注册站点回退内置逻辑（P1-5）
             conn = get_connector(page_url)
             resolve_reader_fn = conn["resolve"] if conn else resolve_reader
@@ -3895,9 +4479,12 @@ class ComicDownloaderApp:
                     comic_name = extract_comic_name_from_html(reader_url, session.get(reader_url, timeout=HTTP_TIMEOUT).text)
                 self._emit("log", f"{prefix} 漫画名: {comic_name}", COLOR_SUCCESS)
 
-            # 2. 日译中（失败自动降级用原名）
+            # 2. 日译中（失败自动降级用原名）；用户显式给了章节名则直接用它
             final_name = comic_name
-            if translate and re.search(r"[\u3040-\u30ff]", comic_name):
+            if name_override:
+                final_name = name_override
+                self._emit("log", f"{prefix} 使用指定名称: {final_name}", COLOR_SUCCESS)
+            elif translate and re.search(r"[\u3040-\u30ff]", comic_name):
                 self._emit("log", f"{prefix} 正在日译中…", COLOR_SUBTLE)
                 zh = translate_ja_zh(comic_name)
                 if zh:
@@ -3921,9 +4508,16 @@ class ComicDownloaderApp:
             with _fallback_lock:
                 _refreshed_api["url"] = None
                 _refreshed_api["prefix"] = None
+            # 目录页和阅读页不能共用 session：站点会把同一会话的阅读页判成 404
+            # （实测目录 200 → 阅读页 404；全新 session 直接 200）。
+            if is_archive and ("smallcolor" in page_url or "xiaoxiaocomic" in page_url):
+                _s2 = requests.Session()
+                _s2.headers.update(session.headers)
+                _s2.proxies = dict(session.proxies or {})
+                session = _s2
             api_url, path_prefix = fetch_vars_fn(reader_url, session)
             session.headers["Referer"] = reader_url
-            final_name, _renamed = _resolve_out_dir(out_root, final_name)
+            final_name, _renamed = _resolve_out_dir(out_root, final_name, page_url)
             if _renamed:
                 self._emit("log",
                            f"{prefix} 目标目录已被另一部漫画占用，改名保存为 {final_name}",
@@ -4199,7 +4793,9 @@ class ComicDownloaderApp:
                     if final_failed == 0 and not abort:
                         try:
                             with open(done_mark, "w", encoding="utf-8") as f:
-                                json.dump({"name": final_name, "pages": count_done_pages(out_dir),
+                                json.dump({"name": final_name, "url": page_url,
+                                           "url_key": _url_key(page_url),
+                                           "pages": count_done_pages(out_dir),
                                            "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False)
                         except Exception:
                             pass
@@ -4239,6 +4835,41 @@ class ComicDownloaderApp:
             self._emit("log", f"{prefix} 下载失败: {e}", COLOR_ERROR)
             self._emit("status", (f"{prefix} 下载失败", COLOR_ERROR))
             return (False, "", 0, 0, "", str(e))
+
+    def _expand_catalog_urls(self, urls, translate=False):
+        """把目录页展开成每一集的阅读链接，返回 (urls, {url: 章节名})。"""
+        import requests
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": UA})
+        out, extra = [], {}
+        for u in urls:
+            title, chapters = resolve_reader_list(u, sess)
+            if len(chapters) < 2:
+                out.append(u)
+                continue
+            # 目录页标题是日文时先翻译一次，展开出来的章节名才会是中文
+            if (translate and re.search(r"[\u3040-\u30ff]", title or "")):
+                zh = translate_ja_zh(title)
+                if zh:
+                    title = zh
+            for i, (text, href) in enumerate(chapters[:200], 1):
+                out.append(href)
+                # 链接文字不是章节号（如「上/下」）时按顺序编号，保证能排序和归类
+                label = text if _looks_like_chapter_name(text) else ("第%d话" % i)
+                name = label if (title and label.startswith(title)) else (title + " " + label).strip()
+                extra[href] = name or label
+        return out, extra
+
+    def _open_out_root(self):
+        """打开当前保存位置（每部漫画是它下面的一个子目录）。"""
+        d = (self.dir_var.get().strip() or self._default_outdir())
+        if os.path.isdir(d):
+            try:
+                os.startfile(d)
+            except OSError as e:
+                messagebox.showwarning("提示", f"无法打开目录：{e}")
+        else:
+            messagebox.showinfo("提示", "保存位置还不存在：\n%s" % d)
 
     def open_folder(self):
         d = getattr(self, "last_dir", None)
@@ -4737,9 +5368,14 @@ class ComicDownloaderApp:
                  font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_SUBTLE).pack(anchor="w")
         btns = tk.Frame(win, bg=COLOR_PANEL)
         btns.pack(fill="x", padx=10)
+        # 第二行：文件整理 / 磁盘相关。第一行在 820px 最小宽度下已经贴边
+        # （加「按漫画归类」+「留存三版本」+ 体积提示后约 990px > 820），
+        # 与其挤掉「补色」这种高频按钮，不如另起一行。
+        btns2 = tk.Frame(win, bg=COLOR_PANEL)
+        btns2.pack(fill="x", padx=10, pady=(4, 0))
 
-        def mk(text, cmd):
-            b = self._btn(btns, text, cmd)
+        def mk(text, cmd, parent=None):
+            b = self._btn(parent or btns, text, cmd)
             b.configure(pady=4, padx=10, fg=COLOR_TEXT)
             b._base_fg = COLOR_TEXT
             return b
@@ -4755,6 +5391,9 @@ class ComicDownloaderApp:
         mk("重命名", lambda: self._manager_rename(win, listbox, status)).pack(side="left", padx=4)
         mk("查重", lambda: self._manager_dedup(win, listbox, status)).pack(side="left", padx=4)
         mk("封面整理", lambda: self._manager_cover(win, listbox, status)).pack(side="left", padx=4)
+        # 按漫画归类：同一部漫画的多话各自是平级目录，这条入口把它们收进系列目录
+        mk("按漫画归类", lambda: self._manager_organize(win, listbox, status),
+           parent=btns2).pack(side="left", padx=(0, 4))
         mk("补色", lambda: self._manager_colorize(win, listbox, status)).pack(side="left", padx=4)
         # 「参考(自动)」按钮与其背后的整套实现（彩页检测 / 参考排序 / 参考池清单）
         # 已整体删除：参考图方案放弃（会把人物发色强行同化），后端不再接收参考图。
@@ -4766,6 +5405,18 @@ class ComicDownloaderApp:
                        activebackground=COLOR_PANEL, activeforeground=COLOR_TEXT,
                        selectcolor=COLOR_INPUT, relief="flat", cursor="hand2"
                        ).pack(side="left", padx=4)
+        # 三版本留存开关 + 体积提示：一本 200 页的书多占 0.8–1.2GB，而回收入口还没做，
+        # 用户必须能一眼看到这笔成本、并且能关掉。
+        self._mgr_kv_var = tk.BooleanVar(
+            value=bool(self.keep_versions_var.get()) if hasattr(self, "keep_versions_var") else True)
+        tk.Checkbutton(btns2, text="留存三版本", variable=self._mgr_kv_var,
+                       font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_SUBTLE,
+                       activebackground=COLOR_PANEL, activeforeground=COLOR_TEXT,
+                       selectcolor=COLOR_INPUT, relief="flat", cursor="hand2"
+                       ).pack(side="left", padx=(16, 0))
+        self._mgr_kv_hint = tk.Label(btns2, text="", font=(FONT, 9),
+                                     bg=COLOR_PANEL, fg=COLOR_MUTED)
+        self._mgr_kv_hint.pack(side="left", padx=(2, 4))
         mk("关闭", win.destroy).pack(side="right", padx=4)
         body = tk.Frame(win, bg=COLOR_PANEL)
         body.pack(fill="both", expand=True, padx=10, pady=8)
@@ -4788,6 +5439,11 @@ class ComicDownloaderApp:
         info_label = tk.Label(right, text="", font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_SUBTLE,
                               justify="left", anchor="w", wraplength=340)
         info_label.pack(fill="x", pady=(6, 0))
+        # 版本缓存回收入口：_versions 默认开启、一本几百 MB，必须给"看得见成本、
+        # 点得到回收"的路径。竖排在信息区下面，不去挤本来就满的按钮行。
+        self._mgr_info_label = info_label
+        self._mgr_prune_btn = self._btn(right, "清理版本缓存", self._manager_prune_versions)
+        self._mgr_prune_btn.pack(fill="x", pady=(6, 0))
         status = tk.Label(win, text="", font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_SUBTLE, anchor="w")
         status.pack(fill="x", padx=10, pady=(0, 8))
         listbox.bind("<<ListboxSelect>>",
@@ -4842,7 +5498,17 @@ class ComicDownloaderApp:
         p = listbox.get(sel[0]).split(" | ")[-1]
         if not os.path.isdir(p):
             return
+        self._mgr_sel_path = p
         info_label.configure(text=_manager_manga_info(p))
+        # 选中哪本就在开关旁边报哪本的体积代价（按当前页数 × 3 × 平均页大小估）
+        try:
+            _hint = self._mgr_kv_hint
+            if self._mgr_kv_var.get():
+                _hint.configure(text="将额外占用约 %s" % fmt_bytes(estimate_versions_bytes(p)))
+            else:
+                _hint.configure(text="已关闭，不留存中间版本")
+        except Exception:
+            pass
         img = _manager_first_image(p)
         if img:
             _manager_load_thumb(thumb_label, img)
@@ -5094,6 +5760,175 @@ class ComicDownloaderApp:
         messagebox.showinfo("封面整理", "完成：新建封面 %d 个，跳过 %d 个（已有 cover）\n\n%s" % (
             made, skip, "\n".join(detail[:30])), parent=win)
         status.configure(text="封面整理：新建 %d，跳过 %d" % (made, skip))
+    def _manager_prune_versions(self):
+        """清理选中目录的 _versions 中间版本缓存（先预演体积，再确认执行）。
+
+        为什么放在管理窗口：_versions 是默认开启的，一本 200 页约 0.8–1.2GB，
+        磁盘吃满时的表现是「下载莫名中止」，用户联想不到是版本缓存。
+        清理只删 `_versions/`——主目录的成品页一个字节都不动（html_reader 里
+        有专门的"主目录名单+字节不变"约束与测试）。
+        """
+        path = getattr(self, "_mgr_sel_path", "") or ""
+        if not path or not os.path.isdir(path):
+            messagebox.showinfo("清理版本缓存", "请先在列表里选择一本漫画", parent=self.root)
+            return
+        try:
+            import html_reader as _hr
+        except Exception as e:
+            messagebox.showerror("清理版本缓存", "html_reader 模块缺失：%s" % e, parent=self.root)
+            return
+        try:
+            dry = _hr.prune_versions(path, dry_run=True)
+        except Exception as e:
+            messagebox.showerror("清理版本缓存", "统计失败：%s" % e, parent=self.root)
+            return
+        if not (dry.get("removed_files") or dry.get("removed_other")):
+            messagebox.showinfo(
+                "清理版本缓存",
+                "该目录没有可清理的版本缓存。\n（_versions 不存在或已经是空的）",
+                parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "清理版本缓存",
+                "目录：%s\n\n将删除：\n  %d 页中间版本副本\n  共 %s\n\n"
+                "主目录里的成品页不会被改动；清理后 HTML 只会剩最终版（单版本）。\n继续？"
+                % (os.path.basename(path.rstrip("/\\")),
+                   int(dry.get("removed_files") or 0),
+                   fmt_bytes(dry.get("removed_bytes") or 0)), parent=self.root):
+            return
+        rep = _hr.prune_versions(path)
+        if not rep.get("ok"):
+            messagebox.showerror("清理版本缓存", "清理失败：%s" % (rep.get("error") or "未知错误"),
+                                 parent=self.root)
+            return
+        messagebox.showinfo(
+            "清理版本缓存",
+            "已释放 %s（%d 页）。\n主目录成品未改动。" % (
+                fmt_bytes(rep.get("removed_bytes") or 0),
+                int(rep.get("removed_files") or 0)), parent=self.root)
+        # 重新算一遍信息区的体积提示，别让用户看到过期的数字
+        try:
+            self._mgr_info_label.configure(text=_manager_manga_info(path))
+        except Exception:
+            pass
+
+    def _manager_organize(self, win, listbox, status):
+        """按漫画系列归类：<根目录>/<章节> → <根目录>/<系列>/<章节>。
+
+        必须「先预览、后执行」：这套规则是**从目录名猜结构**，猜错就是把整棵
+        目录树挪走（虽然写了撤销清单，但用户第一反应是「我的文件呢」）。
+        所以预览里逐条列出 源→目标，冲突标红，点了确认才动文件。
+
+        实现见 library_organize.py（纯文件操作，可脱离界面单测）。
+        撤销记录写在该根目录的 _organize_undo.json，按批次保存。
+        """
+        try:
+            import library_organize as org
+        except Exception as e:
+            messagebox.showerror("按漫画归类", "归类模块缺失：%s" % e, parent=win)
+            return
+        base = getattr(self, "_mgr_base", "") or ""
+        if not base or not os.path.isdir(base):
+            messagebox.showinfo("提示", "请先用「根目录」选择漫画根目录", parent=win)
+            return
+        try:
+            rows = org.plan(base)
+        except Exception as e:
+            messagebox.showerror("按漫画归类", "扫描失败：%s" % e, parent=win)
+            return
+        if not rows:
+            messagebox.showinfo(
+                "按漫画归类",
+                "根目录下没有可归类的章节目录。\n\n"
+                "规则：目录名里带「第12话 / 第3卷 / Ch.12 / Vol.3 / (12) / [12] / - 12」\n"
+                "这类章节标记时，去掉标记后的名字当作系列名；\n"
+                "剥不出名字的目录保持原位，不会被移动。", parent=win)
+            return
+
+        pw = tk.Toplevel(win)
+        pw.title("按漫画归类 · 迁移预览")
+        pw.configure(bg=COLOR_PANEL)
+        self._fit_dialog(pw, 900, 560, 640, 400, center_on=win)
+        pw.transient(win)
+        tk.Label(pw, text="根目录：%s" % base, font=(FONT, 9), bg=COLOR_PANEL,
+                 fg=COLOR_SUBTLE, anchor="w").pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(pw, text="迁移预览（确认前不会改动任何文件）　红色=目标已存在，执行时自动加序号",
+                 font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_TEXT, anchor="w"
+                 ).pack(fill="x", padx=12, pady=(0, 6))
+        body = tk.Frame(pw, bg=COLOR_PANEL)
+        body.pack(fill="both", expand=True, padx=12)
+        sb = ttk.Scrollbar(body, orient="vertical", style="Thin.Vertical.TScrollbar")
+        sb.pack(side="right", fill="y")
+        lst = tk.Listbox(body, font=(FONT, 9), bg=COLOR_INPUT, fg=COLOR_TEXT,
+                         selectbackground=COLOR_PRIMARY, selectforeground="#ffffff",
+                         yscrollcommand=sb.set, activestyle="none")
+        lst.pack(side="left", fill="both", expand=True)
+        sb.config(command=lst.yview)
+        for r in rows:
+            lst.insert("end", org.format_row(r))
+            if r.get("conflict") or r.get("blocked"):
+                lst.itemconfig("end", foreground=COLOR_ERROR)
+        n_bad = sum(1 for r in rows if r.get("conflict") or r.get("blocked"))
+        # 撤销入口和预览同屏：用户看到「上次往哪挪了」时就在找撤销按钮，
+        # 放到别处等于没有（点了找不到就会认为归档不可逆）。
+        last = org.last_batch(base) or {}
+        undo_hint = ""
+        if last.get("moves"):
+            undo_hint = "　上次整理：%s，%d 条（可撤销）" % (
+                last.get("time") or "未知时间", len(last["moves"]))
+        tk.Label(pw, text="%d 条待迁移，%d 条冲突。%s" % (len(rows), n_bad, undo_hint),
+                 font=(FONT, 9), bg=COLOR_PANEL, fg=COLOR_SUBTLE, anchor="w"
+                 ).pack(fill="x", padx=12, pady=(6, 0))
+        bar = tk.Frame(pw, bg=COLOR_PANEL)
+        bar.pack(fill="x", padx=12, pady=8)
+
+        def do_undo():
+            if not (org.last_batch(base) or {}).get("moves"):
+                messagebox.showinfo("撤销整理", "没有可撤销的整理记录", parent=pw)
+                return
+            if not messagebox.askyesno("撤销整理",
+                                       "把最近一次归类的目录搬回原位？（不覆盖已有目录）",
+                                       parent=pw):
+                return
+            restored, failed = org.undo(base)
+            lines = ["已恢复 %d 条" % len(restored)]
+            if failed:
+                lines.append("失败 %d 条（需手工搬回）：" % len(failed))
+                lines.extend("  %s：%s" % (os.path.basename(str(p)), why)
+                             for p, why in failed[:10])
+            messagebox.showinfo("撤销整理", "\n".join(lines), parent=pw)
+            pw.destroy()
+            self._manager_scan(listbox, status)
+            status.configure(text="撤销整理：恢复 %d 条，失败 %d 条"
+                             % (len(restored), len(failed)))
+
+        def do_apply():
+            if not messagebox.askyesno(
+                    "执行归类",
+                    "按预览把 %d 个目录移动到对应系列目录下？\n\n"
+                    "迁移记录会写入根目录的 _organize_undo.json，"
+                    "之后可用「撤销上次整理」还原。" % len(rows), parent=pw):
+                return
+            moves, failed, skipped = org.apply_plan(rows, base)
+            lines = ["已迁移 %d 条" % len(moves)]
+            if skipped:
+                lines.append("跳过 %d 条" % len(skipped))
+            if failed:
+                lines.append("失败 %d 条：" % len(failed))
+                lines.extend("  %s：%s" % (os.path.basename(str(p)), why)
+                             for p, why in failed[:10])
+            lines.append("")
+            lines.append("要还原：重新打开本窗口 →「撤销上次整理」")
+            messagebox.showinfo("按漫画归类", "\n".join(lines), parent=pw)
+            pw.destroy()
+            self._manager_scan(listbox, status)
+            status.configure(text="按漫画归类：迁移 %d，失败 %d，跳过 %d"
+                             % (len(moves), len(failed), len(skipped)))
+
+        self._btn(bar, "关闭", pw.destroy).pack(side="right", padx=4)
+        self._btn(bar, "撤销上次整理", do_undo).pack(side="right", padx=4)
+        self._btn(bar, "执行迁移", do_apply).pack(side="right", padx=4)
+
     def _manager_colorize(self, win, listbox, status):
         """对选中（无选中则全部）漫画目录批量补色。
 
@@ -5140,7 +5975,7 @@ class ComicDownloaderApp:
         except Exception:
             pass
         try:
-            steps = int(self.colorize_steps_var.get() or 20)
+            steps = int(self.colorize_steps_var.get() or MANGANINJA_DEFAULT_STEPS)
         except Exception:
             steps = 20
         try:
@@ -5149,10 +5984,10 @@ class ComicDownloaderApp:
             seed = 0
         style = "realistic" if self.colorize_realistic_var.get() else "manga"
         r_preset = self.colorize_realistic_preset_var.get()
-        inject = self.colorize_inject_var.get()
         resolution = self.colorize_res_var.get().strip() or COLORIZE_RES_DEFAULT
         up_mode, up_factor = _upscale_args(self.colorize_upscale_var.get())
         auto_close = bool(self.colorize_auto_shutdown_var.get())
+        pipeline_v2 = bool(self.pipeline_v2_var.get())
 
         name = os.path.basename(paths[0].rstrip("/\\")) if len(paths) == 1 else "%d 部" % len(paths)
         czwin = tk.Toplevel(win)
@@ -5275,16 +6110,22 @@ class ComicDownloaderApp:
             except tk.TclError:
                 return
 
+        # 留存开关在**主线程**读一次：worker 里读 Tk 变量既非线程安全，也会让
+        # 「任务跑到一半用户改勾选」污染同批参数（与 cz_cfg 快照同一套规矩）
+        try:
+            _keep_v = bool(self._mgr_kv_var.get())
+        except Exception:
+            _keep_v = True
         threading.Thread(target=self._manager_colorize_worker,
                          args=(paths, q, steps, seed, style, resolution,
-                               up_mode, up_factor, auto_close, r_preset, inject,
-                               self._mgr_cz_stop),
+                               up_mode, up_factor, auto_close, r_preset,
+                               self._mgr_cz_stop, _keep_v),
                          daemon=True).start()
         czwin.after(200, _poll)
 
     def _manager_colorize_worker(self, paths, q, steps, seed, style, resolution,
                                  up_mode, up_factor, auto_close, r_preset="",
-                                 inject="关", stop_evt=None):
+                                 stop_evt=None, keep_versions=True):
         """后台线程：逐个目录跑 batch_colorize.py，进度推到进度窗。
 
         这里不再自行做彩页检测/参考池选择：跳过已上色页由后端 --skip-color 负责
@@ -5294,13 +6135,13 @@ class ComicDownloaderApp:
         try:
             return self._manager_colorize_run(paths, q, steps, seed, style, resolution,
                                               up_mode, up_factor, auto_close, r_preset,
-                                              inject, stop_evt, t0)
+                                              stop_evt, t0, keep_versions)
         finally:
             self._mgr_cz_alive = False
 
     def _manager_colorize_run(self, paths, q, steps, seed, style, resolution,
-                              up_mode, up_factor, auto_close, r_preset, inject,
-                              stop_evt, t0):
+                              up_mode, up_factor, auto_close, r_preset,
+                              stop_evt, t0, keep_versions=True):
         try:
             import core
             q.put(("text", "启动 ComfyUI…"))
@@ -5343,10 +6184,13 @@ class ComicDownloaderApp:
                                       up_mode=up_mode, up_factor=up_factor,
                                       resolution=resolution,
                                       realistic_preset=r_preset,
-                                      inject=inject)
+                                      keep_versions=keep_versions,
+                                      pipeline_v2=pipeline_v2)
             r = _run_colorize_job(
                 cmd, on_line=_mk_cb(i),
-                should_stop=(stop_evt.is_set if stop_evt is not None else None))
+                should_stop=(stop_evt.is_set if stop_evt is not None else None),
+                # 管理窗口的取消同样是用户对自己刚提交的任务点的，必须真停
+                purge=True)
             if r.get("cancelled"):
                 q.put(("text", "已取消：本目录剩余页未处理（已完成页保留，重跑会跳过）"))
                 break
@@ -5414,8 +6258,13 @@ def _raises(fn):
         return True
 
 
-def _self_test():
-    """无 GUI 核心逻辑自检（--self-test）：纯函数断言，不联网不开窗（P2-28）"""
+def _self_test(purge_comfy=False):
+    """无 GUI 核心逻辑自检（--self-test）：纯函数断言，不联网不开窗（P2-28）。
+
+    purge_comfy：默认 False——自检**不得**有任何破坏性副作用。唯一的破坏性动作
+    是清 ComfyUI 队列（`/interrupt` 会打断机器上此刻正在跑的任务，不论提交者），
+    要清理必须显式给 --purge-comfy 且队列空闲，见 _selftest_purge_allowed()。
+    """
     import tempfile
     import shutil as _sh
     import inspect
@@ -5425,8 +6274,9 @@ def _self_test():
         results.append((name, bool(ok), detail))
 
     def _core_has_clear_queue():
-        """取消时必须能清 ComfyUI 队列（core.clear_comfy_queue），见 _purge_comfy。
+        """取消时必须**能**清 ComfyUI 队列（core.clear_comfy_queue），见 _purge_comfy。
 
+        只验证「能力在」：真正要不要清由 _run_colorize_job(purge=...) 决定，默认不做。
         只 import 不调用：自检不联网、不碰正在跑的任务。
         """
         try:
@@ -5467,12 +6317,11 @@ def _self_test():
         _cfg_p = os.path.join(_tmp_dir, "settings.json")
         globals()["settings_path"] = lambda: _cfg_p
         save_settings({"url": "https://example.com/x", "pack_format": "PDF",
-                       "colorize_inject": "中度", "llm_key": "sk-test-123"})
+                       "llm_key": "sk-test-123"})
         _back = load_settings()
         check("settings_bom_roundtrip",
               _back.get("url") == "https://example.com/x"
-              and _back.get("pack_format") == "PDF"
-              and _back.get("colorize_inject") == "中度",
+              and _back.get("pack_format") == "PDF",
               str(_back.get("url"))[:30])
         # 落盘必须是密文，且读回来能还原明文
         with open(_cfg_p, "r", encoding="utf-8-sig") as _f:
@@ -5569,13 +6418,34 @@ def _self_test():
         _FALLBACK_APIS[:] = _real_fb
         globals()["_fallback_idx"] = _real_idx
 
-    # 补色子进程的取消：should_stop 置位后必须在秒级终止，而不是等整本跑完
+    # 补色子进程的取消：should_stop 置位后必须在秒级终止，而不是等整本跑完。
+    # 这里绝不顺手清 ComfyUI 队列：自检没有向 ComfyUI 提交任何任务，而 /interrupt
+    # 打断的是机器上此刻正在跑的那个任务（实测把同时在跑的出图实验整页打掉过）。
+    # 需要清理得显式给 --purge-comfy，且队列必须空闲（_selftest_purge_allowed）。
     _t_stop = {"t": time.time()}
+    _selftest_purge = _selftest_purge_allowed(bool(purge_comfy))
     _jr = _run_colorize_job(
         [sys.executable, "-c", "import time; time.sleep(30)"],
-        should_stop=lambda: time.time() - _t_stop["t"] > 1.2)
+        should_stop=lambda: time.time() - _t_stop["t"] > 1.2,
+        purge=_selftest_purge)
     check("colorize_job_cancel", bool(_jr.get("cancelled")) and _jr["elapsed"] < 8,
           "elapsed=%.1fs" % _jr["elapsed"])
+
+    # 自检不许有破坏性副作用：purge 默认必须是 False，且自检这条调用必须走
+    # _selftest_purge（= 只有 --purge-comfy 且队列空闲才为 True）。这条用签名 +
+    # 源码静态锁死，因为它出事时的表现是「别人的 GPU 任务被静默打断」，
+    # 在本机自检里根本看不出来。
+    try:
+        _sig_purge = inspect.signature(_run_colorize_job).parameters.get("purge")
+        _src_self = inspect.getsource(_self_test)
+        check("自检默认不清 ComfyUI 队列",
+              _sig_purge is not None and _sig_purge.default is False
+              and "purge=_selftest_purge" in _src_self,
+              "default=%r wired=%s" % (
+                  None if _sig_purge is None else _sig_purge.default,
+                  "purge=_selftest_purge" in _src_self))
+    except Exception as _e_pg:
+        check("自检默认不清 ComfyUI 队列", False, str(_e_pg))
 
     # make_cbz + count_done_pages：临时目录造最小图片
     tmp = tempfile.mkdtemp(prefix="comic_selftest_")
@@ -5605,11 +6475,15 @@ def _self_test():
         if hp and os.path.isfile(hp):
             with open(hp, encoding="utf-8") as f:
                 body = f.read()
-        # make_html 现为 base64 内嵌（单文件可携，代价是体积膨胀），
-        # 不再用相对路径 src——断言按新契约查内嵌 img 与页数
-        n_img = body.count("<img ")
-        check("make_html 内嵌全部页", n_img == 2 and "data:image/png;base64," in body,
-              "n_img=%d html=%r" % (n_img, body[:80]))
+        # make_html 现为「三版本阅读器」（html_reader.py）：整页 base64 内嵌在
+        # BOOK.versions[].files 里，页面里另有缩略图条（JPEG data URI）。所以断言
+        # 口径改成「两个版本的整页 data URI 都在、阅读器骨架在」，不再数 <img> 个数
+        # ——缩略图条渲染几张是实现细节，不该钉死。
+        check("make_html 内嵌全部页",
+              body.count("data:image/png;base64,") == 2
+              and "var BOOK = " in body
+              and 'id="flow"' in body,
+              "png_data=%d html=%r" % (body.count("data:image/png;base64,"), body[:80]))
         pp = make_pdf(sub, os.path.join(root, "某漫画.pdf"))
         ok_pdf = bool(pp) and os.path.isfile(pp) and os.path.getsize(pp) > 500
         check("make_pdf", ok_pdf)
@@ -5909,20 +6783,13 @@ def _self_test():
               COLORIZE_REALISTIC_PRESETS.get(k) == dict(v) for k, v in _cfg_presets.items()),
           "config=%s gui=%s" % (sorted(_cfg_presets), sorted(COLORIZE_REALISTIC_PRESETS)))
     _rname = COLORIZE_REALISTIC_DEFAULT
-    _p = COLORIZE_REALISTIC_PRESETS[_rname]
     _rc = _build_colorize_cmd("X", style="realistic", realistic_preset=_rname)
+    # v2 唯一管线：写实参数由后端固定，命令行不再携带档位数值
     check("v313_preset_wired",
-          _rc[_rc.index("--realistic-denoise") + 1] == "%.2f" % float(_p["denoise"])
-          and _rc[_rc.index("--realistic-strength") + 1] == "%.2f" % float(_p["strength"])
-          and _rc[_rc.index("--realistic-steps") + 1] == str(int(_p["steps"])),
-          str(_rc[-6:]))
-    # 档位名必须一起下发：后端在 Qwen 引擎下靠这个名字查 config.REALISTIC_PRESETS。
-    # 只发数值不发名字，改 config 里的档位数值后旧缓存指纹会静默失效——这种
-    # 「参数发了但没生效」的坑最难查。
-    check("v313_preset_name_wired",
-          "--real-preset" in _rc
-          and _rc[_rc.index("--real-preset") + 1] == _rname,
-          str(_rc[_rc.index("--real-preset"):][:2]) if "--real-preset" in _rc else "缺 --real-preset")
+          "--v2" in _rc and "--realistic-denoise" not in _rc,
+          str(_rc))
+    # v2 唯一管线：写实参数由后端固定，命令行不再携带档位名
+    check("v313_preset_name_wired", "--real-preset" not in _rc, str(_rc))
     # Krea2 引擎跑的是 config 里社区实测的固定参数，不吃这套档位（后端 batch_colorize
     # 里 real_engine=="krea2" 分支直接忽略 --realistic-*）。这里的断言是反向契约：
     # 预设表**不得**再混进 k2_* 键——那是旧设计（按引擎查不同数值），会让「档位只管
@@ -5957,29 +6824,6 @@ def _self_test():
               "X", style="realistic", realistic_preset="不存在的档位")
           and "--realistic-denoise" not in _build_colorize_cmd(
               "X", style="realistic", realistic_preset=None))
-
-    # ---- v3.13.1：线条增强（postproc 墨迹回注）的档位与接线 ----
-    check("v3131_inject_table",
-          _inject_alpha("关") == 0.0
-          and 0.0 < _inject_alpha("轻度") < _inject_alpha("中度") < _inject_alpha("强力")
-          and _inject_alpha("不存在的档") == 0.0,
-          str(COLORIZE_INJECT_LABELS))
-    check("v3131_inject_wired",
-          "--post-inject" in _build_colorize_cmd("X", inject="中度")
-          and _build_colorize_cmd("X", inject="中度")[
-              _build_colorize_cmd("X", inject="中度").index("--post-inject") + 1]
-              == "%.2f" % COLORIZE_INJECT_LABELS["中度"],
-          str(_build_colorize_cmd("X", inject="中度")[-2:]))
-    # 关档不能往命令行塞 --post-inject 0：那会把后端默认值覆盖成显式 0，
-    # 将来后端默认值改了这里就成了静默反悔点
-    check("v3131_inject_off_clean",
-          "--post-inject" not in _build_colorize_cmd("X", inject="关")
-          and "--post-inject" not in _build_colorize_cmd("X")
-          and "--post-inject" not in _build_colorize_cmd("X", inject="乱填"))
-    check("v3131_postproc_module",
-          callable(getattr(_postproc(), "apply", None))
-          and callable(getattr(_postproc(), "normalize_white", None))
-          and callable(getattr(_postproc(), "reinject_ink_detail", None)))
 
     # ---- v3.13.2 补色进度：后端每页发 progress 行，界面才有确定进度条 ----
     # 以前整条补色只有一个 indeterminate 走马灯，看不出第几页/还剩多久。协议一旦
@@ -6064,6 +6908,229 @@ def _self_test():
     except Exception as _e:
         check("worker_cz_snapshot", False, str(_e))
 
+    # ---- 三版本阅读器 + 按漫画归类 ----
+    # 这两块的跨文件契约最容易悄悄漂移：_versions/<stage> 子目录名同时被
+    # batch_colorize.py（写）、html_reader.py（读）使用，改一处不改另一处，
+    # HTML 就只剩一份可看，而且全程不报错。所以这里既验行为，也验约定本身。
+    try:
+        import html_reader as _hr
+        _vroot = tempfile.mkdtemp(prefix="comic_ver_")
+        try:
+            _vd = os.path.join(_vroot, "某漫画")
+            _pages = (("", (200, 20, 20)), ("original", (8, 8, 8)),
+                      ("color", (30, 120, 240)), ("real", (250, 200, 40)))
+            for _i in (1, 2):
+                for _sub, _color in _pages:
+                    _p = os.path.join(_vd, "_versions", _sub, "%04d.png" % _i)
+                    os.makedirs(os.path.dirname(_p), exist_ok=True)
+                    Image.new("RGB", (40, 60), _color).save(_p)
+            _book = _hr.build_book(_vd)
+            _keys = [v["key"] for v in _book["versions"]]
+            _labels = [v["label"] for v in _book["versions"]]
+            check("html_reader 三版本", _keys == ["original", "color", "real"]
+                  and _labels == ["原版", "上色版", "写实版"], "%s %s" % (_keys, _labels))
+            # 快照存的是「覆盖前」的内容，主目录比最深快照深一格。这三条用例专门钉
+            # 那个错位：三阶段全在时错位后结果依然正确，光测它等于没测（评审 R2）。
+            _no = (220, 20, 20)
+            _v2 = os.path.join(_vroot, "只补色")
+            os.makedirs(os.path.join(_v2, "_versions", "original"), exist_ok=True)
+            for _i in (1, 2):
+                Image.new("RGB", (40, 60), _no).save(os.path.join(_v2, "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (8, 8, 8)).save(
+                    os.path.join(_v2, "_versions", "original", "%04d.png" % _i))
+            _b2 = _hr.build_book(_v2)
+            _k2 = [v["key"] for v in _b2["versions"]]
+            _main2 = os.path.basename(os.path.dirname(
+                [v for v in _b2["versions"] if v["key"] == "color"][0]["files"][0]))
+            check("html_reader 只补色不把彩色标成原版",
+                  _k2 == ["original", "color"] and _main2 == "只补色",
+                  "%s main=%s" % (_k2, _main2))
+            _v3 = os.path.join(_vroot, "补色写实")
+            os.makedirs(os.path.join(_v3, "_versions", "original"), exist_ok=True)
+            os.makedirs(os.path.join(_v3, "_versions", "color"), exist_ok=True)
+            for _i in (1, 2):
+                Image.new("RGB", (40, 60), (20, 160, 20)).save(
+                    os.path.join(_v3, "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (8, 8, 8)).save(
+                    os.path.join(_v3, "_versions", "original", "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (30, 120, 240)).save(
+                    os.path.join(_v3, "_versions", "color", "%04d.png" % _i))
+            _b3 = _hr.build_book(_v3)
+            _k3 = [v["key"] for v in _b3["versions"]]
+            _main3 = os.path.basename(os.path.dirname(
+                [v for v in _b3["versions"] if v["key"] == "real"][0]["files"][0]))
+            check("html_reader 补色+写实仍有写实版",
+                  _k3 == ["original", "color", "real"] and _main3 == "补色写实",
+                  "%s main=%s" % (_k3, _main3))
+            # 只补色时 _versions/color 是「收尾登记的副本」（内容 == 主目录）。
+            # 不区分它和「覆盖前的快照」，+1 推断会凭空多造一个写实版——封面上
+            # 两个按钮点开同一张图（QA 按五种产物形态枚举发现的回归）。
+            _v4 = os.path.join(_vroot, "收尾登记")
+            os.makedirs(os.path.join(_v4, "_versions", "original"), exist_ok=True)
+            os.makedirs(os.path.join(_v4, "_versions", "color"), exist_ok=True)
+            for _i in (1, 2):
+                Image.new("RGB", (40, 60), (200, 40, 40)).save(
+                    os.path.join(_v4, "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (200, 40, 40)).save(
+                    os.path.join(_v4, "_versions", "color", "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (8, 8, 8)).save(
+                    os.path.join(_v4, "_versions", "original", "%04d.png" % _i))
+            _k4 = [v["key"] for v in _hr.build_book(_v4)["versions"]]
+            check("html_reader 收尾登记不额外造版本", _k4 == ["original", "color"],
+                  str(_k4))
+            # R7：80% 是**闭区间**可用线，且 complete 与 note/missing 不互斥
+            _v5 = os.path.join(_vroot, "覆盖率")
+            os.makedirs(os.path.join(_v5, "_versions", "original"), exist_ok=True)
+            for _i in range(1, 6):          # 主目录 5 页
+                Image.new("RGB", (40, 60), (30, 120, 240)).save(
+                    os.path.join(_v5, "%04d.png" % _i))
+            for _i in range(1, 5):          # 快照 4 页 = 正好 80%
+                Image.new("RGB", (40, 60), (8, 8, 8)).save(
+                    os.path.join(_v5, "_versions", "original", "%04d.png" % _i))
+            _ov = {v["key"]: v for v in _hr.build_book(_v5)["versions"]}["original"]
+            check("R7 正好 80% 算可用但缺页提示保留",
+                  _ov.get("complete") is True and _ov.get("missing") == 1
+                  and bool(_ov.get("note")),
+                  "complete=%s missing=%s" % (_ov.get("complete"), _ov.get("missing")))
+            # V3：与上一阶段几乎相同 -> 只加灰字提示，不隐藏版本、不影响 complete。
+            # 必须用条纹而不是纯色：均匀图的 SSIM 方差为 0，全靠亮度项，两张纯色
+            # 差一点点就掉到 0.6（QA 实测），会误判成"实现坏了"。
+            _v6 = os.path.join(_vroot, "几乎相同")
+            os.makedirs(os.path.join(_v6, "_versions", "original"), exist_ok=True)
+            _stripe = Image.new("RGB", (64, 96), (255, 255, 255))
+            for _x in range(0, 64, 16):
+                _stripe.paste((0, 0, 0), (_x, 0, _x + 8, 96))
+            _stripe2 = _stripe.copy()
+            # 这一笔必须落在**白条**上（x=8..15）：落在黑条里像素不变，两张图会
+            # 逐字节相同，反而被「副本识别」判成同一阶段，测不到相似度逻辑
+            _stripe2.paste((0, 0, 0), (10, 6, 12, 24))   # 只多一笔：相似但非同一张
+            for _i in (1, 2, 3):
+                _stripe2.save(os.path.join(_v6, "_versions", "original",
+                                           "%04d.png" % _i))
+                _stripe.save(os.path.join(_v6, "%04d.png" % _i))
+            _b6 = _hr.build_book(_v6)
+            _c6 = [v for v in _b6["versions"] if v["key"] == "color"]
+            check("V3 相似只提示不裁版本",
+                  len(_b6["versions"]) == 2 and bool(_c6)
+                  and bool(_c6[0].get("advisory")) and _c6[0].get("complete") is True,
+                  "keys=%s advisory=%r" % ([v["key"] for v in _b6["versions"]],
+                                           _c6[0].get("advisory") if _c6 else None))
+            # R8：清理 _versions 不动主目录，且清理后仍能出单版本 HTML
+            _v7 = os.path.join(_vroot, "清理")
+            os.makedirs(os.path.join(_v7, "_versions", "original"), exist_ok=True)
+            for _i in (1, 2):
+                Image.new("RGB", (40, 60), (30, 120, 240)).save(
+                    os.path.join(_v7, "%04d.png" % _i))
+                Image.new("RGB", (40, 60), (8, 8, 8)).save(
+                    os.path.join(_v7, "_versions", "original", "%04d.png" % _i))
+            _before = {n: os.path.getsize(os.path.join(_v7, n))
+                       for n in os.listdir(_v7) if n.lower().endswith(".png")}
+            _dry = _hr.prune_versions(_v7, dry_run=True)
+            _pr = _hr.prune_versions(_v7)
+            _after = {n: os.path.getsize(os.path.join(_v7, n))
+                      for n in os.listdir(_v7) if n.lower().endswith(".png")}
+            check("R8 清理版本缓存不动主目录",
+                  _dry["removed_files"] == 2 and _pr["removed_files"] == 2
+                  and _before == _after
+                  and not os.path.exists(os.path.join(_v7, "_versions")),
+                  "dry=%s real=%s" % (_dry["removed_files"], _pr["removed_files"]))
+            check("最终阶段标记约定一致",
+                  getattr(_hr, "FINAL_MARKER", None) == ".final_stage",
+                  str(getattr(_hr, "FINAL_MARKER", None)))
+            _hp = _hr.write_reader(_vd, os.path.join(_vroot, "某漫画.html"))
+            _hb = ""
+            if _hp and os.path.isfile(_hp):
+                with open(_hp, encoding="utf-8") as _f:
+                    _hb = _f.read()
+            check("html_reader 内嵌三份整页",
+                  _hb.count("data:image/png;base64,") == 6 and "var BOOK = {" in _hb,
+                  "png=%d" % _hb.count("data:image/png;base64,"))
+            # 历史目录（没有 _versions）必须降级成单版本，而不是报错/空页面
+            _old = os.path.join(_vroot, "老漫画")
+            os.makedirs(_old, exist_ok=True)
+            Image.new("RGB", (40, 60), (1, 2, 3)).save(os.path.join(_old, "0001.png"))
+            _ob = _hr.build_book(_old)
+            check("html_reader 历史目录降级",
+                  len(_ob["versions"]) == 1
+                  and bool(_hr.write_reader(_old, os.path.join(_vroot, "老.html"))),
+                  _ob["versions"][0]["label"] if _ob else "None")
+        finally:
+            _sh.rmtree(_vroot, ignore_errors=True)
+        _bc_src = ""
+        try:
+            with open(COLORIZE_BATCH_PY, "r", encoding="utf-8") as _f:
+                _bc_src = _f.read()
+        except Exception:
+            _bc_src = ""
+        check("版本留存约定一致",
+              "--keep-versions" in _bc_src and "_keep_version(" in _bc_src
+              and '_FINAL_MARKER = ".final_stage"' in _bc_src
+              and "_mark_final_stage(" in _bc_src
+              and '_SOURCE_COLORED = ".source_colored.json"' in _bc_src
+              and "_write_source_colored(" in _bc_src
+              and _hr.VERSIONS_DIR == "_versions"
+              and _hr.FINAL_MARKER == ".final_stage"
+              and _hr.SOURCE_COLORED == ".source_colored.json"
+              and tuple(_hr.STAGES) == ("original", "color", "real"),
+              "reader=%s marker=%s colored=%s"
+              % (_hr.VERSIONS_DIR, _hr.FINAL_MARKER, _hr.SOURCE_COLORED))
+        # 彩色原稿护栏：标记能写能读，且不会被当成"版本缺失"
+        _v8 = os.path.join(_vroot, "彩稿护栏")
+        os.makedirs(os.path.join(_v8, "_versions"), exist_ok=True)
+        for _i in (1, 2):
+            Image.new("RGB", (40, 60), (200, 40, 40)).save(
+                os.path.join(_v8, "%04d.png" % _i))
+        with open(os.path.join(_v8, "_versions", _hr.SOURCE_COLORED), "w",
+                  encoding="utf-8") as _f:
+            _f.write('{"pages":["0001.png","0002.png"],"threshold":0.1}')
+        _b8 = _hr.build_book(_v8)
+        check("彩色原稿标记可读且不虚报缺失",
+              len(_b8.get("source_colored") or []) == 2
+              and not any(v.get("note") for v in _b8["versions"]),
+              str(_b8.get("source_colored")))
+    except Exception as _e_v:
+        check("html_reader 三版本", False, str(_e_v))
+
+    try:
+        import library_organize as _lo
+        _cases = [("拳愿阿修罗 第12话", "拳愿阿修罗"), ("One Piece Ch.12", "One Piece"),
+                  ("进击的巨人 第3巻", "进击的巨人"), ("剑风传奇 (12)", "剑风传奇"),
+                  ("电锯人_12", "电锯人"), ("电锯人", "")]
+        _bad = [(a, _lo.chapter_series(a), b) for a, b in _cases
+                if _lo.chapter_series(a) != b]
+        check("organize 系列名剥离", not _bad, _bad)
+        _oroot = tempfile.mkdtemp(prefix="comic_org_")
+        try:
+            for _n in ("拳愿阿修罗 第12话", "拳愿阿修罗 第13话"):
+                _d = os.path.join(_oroot, _n)
+                os.makedirs(_d, exist_ok=True)
+                Image.new("RGB", (20, 30), (5, 5, 5)).save(os.path.join(_d, "0001.png"))
+            # 同级打包文件必须跟着目录一起搬：_rebuild_existing_archives 是按
+            # 「目录名 + 扩展名」找包的，包留在根目录就永远不再被刷新（评审 R1）
+            with open(os.path.join(_oroot, "拳愿阿修罗 第12话.cbz"), "wb") as _f:
+                _f.write(b"PK\x03\x04dummy")
+            _rows = _lo.plan(_oroot)
+            _kinds = [r.get("kind") for r in _rows]
+            _mv, _fl, _sk = _lo.apply_plan(_rows, _oroot)
+            _series = os.path.join(_oroot, "拳愿阿修罗")
+            _organized = (len(_mv) == 3 and not _fl
+                          and _kinds.count("archive") == 1
+                          and os.path.isfile(os.path.join(
+                              _series, "拳愿阿修罗 第12话", "0001.png"))
+                          and os.path.isfile(os.path.join(
+                              _series, "拳愿阿修罗 第12话.cbz"))
+                          and os.path.isfile(_lo.undo_path(_oroot)))
+            _rb, _rf = _lo.undo(_oroot)
+            check("organize 归类+撤销（含打包文件跟随）",
+                  _organized and len(_rb) == 3 and not _rf
+                  and os.path.isdir(os.path.join(_oroot, "拳愿阿修罗 第12话"))
+                  and os.path.isfile(os.path.join(_oroot, "拳愿阿修罗 第12话.cbz")),
+                  "rows=%s moved=%d restored=%d" % (_kinds, len(_mv), len(_rb)))
+        finally:
+            _sh.rmtree(_oroot, ignore_errors=True)
+    except Exception as _e_o:
+        check("organize 系列名剥离", False, str(_e_o))
+
     failed = [name for name, ok, _ in results if not ok]
     for name, ok, detail in results:
         # detail 一律 str()：自检自己不该因为「详情写成了元组」就崩掉——
@@ -6103,8 +7170,7 @@ def _smoke_check():
         ("V3.6.0-补色脚本", os.path.isfile(COLORIZE_BATCH_PY) and os.path.isfile(COMFY_PYTHON_EXE)),
         ("V3.6.0-补色命令", _build_colorize_cmd("X", steps=20, seed=0,
                                                 resolution="原生")[0] == COMFY_PYTHON_EXE),
-        ("V3.13-写实强度", "--realistic-denoise" in _build_colorize_cmd(
-            "X", style="realistic", realistic_preset=COLORIZE_REALISTIC_DEFAULT)),
+        ("V3.13-v2管线", "--v2" in _build_colorize_cmd("X", style="realistic")),
         ("V3.6.1+-日志清理", callable(rotate_log_file) and callable(cleanup_old_logs)),
     ]
     failed = [name for name, ok in checks if not ok]
@@ -6129,6 +7195,27 @@ def _acquire_singleton():
     return sock
 
 
+_GUI_LOCK_SOCK = None
+
+
+def _gui_single_instance():
+    """同一时间只允许一个 GUI 实例：占一个本地端口，第二个实例 bind 失败即退出。
+
+    命名互斥量在「WMI/快捷方式/不同会话」混合启动时并不可靠，端口是机器级的，
+    而且进程退出会自动释放，不会留下需要手工清理的锁文件。
+    """
+    global _GUI_LOCK_SOCK
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 47653))   # 不设 SO_REUSEADDR：Windows 上它会允许重复绑定
+        s.listen(1)
+        _GUI_LOCK_SOCK = s
+        return True
+    except OSError:
+        return False
+
+
 def _env_check():
     """运行环境兼容性预检（P1-7）：缺 requests/PIL 时给出明确指引，而非裸报错"""
     missing = []
@@ -6147,6 +7234,12 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--self-test", action="store_true")
+    # 破坏性开关默认关：自检唯一会碰外部状态的动作是清 ComfyUI 队列，
+    # 而 /interrupt 打断的是机器上正在跑的任务（不管是谁提交的）。
+    parser.add_argument("--autostart", action="store_true",
+                        help="启动后自动开始下载输入框里恢复的链接（续跑用）")
+    parser.add_argument("--purge-comfy", action="store_true",
+                        help="允许 --self-test 在队列空闲时清理 ComfyUI 队列（默认不做）")
     args, _ = parser.parse_known_args()
 
     # P2-28：无 GUI 核心逻辑自检（不联网、不开窗、立即退出）
@@ -6156,13 +7249,18 @@ def main():
     if args.self_test:
         import traceback
         try:
-            return _self_test()
+            return _self_test(purge_comfy=bool(args.purge_comfy))
         except Exception:
             traceback.print_exc()
             print("self-test: 崩溃（不算通过）")
             return 1
 
     _install_error_hook()
+    # 单实例：两个窗口同时跑同一目录时，补色锁互抢，会表现为「每本都补色失败」
+    if not args.smoke_test and not _gui_single_instance():
+        # 静默退出：再弹一个模态框会留下一个看不见的进程，反而更像卡死
+        print("漫集 MangaKit 已在运行，本实例退出", file=sys.stderr)
+        return 0
     # v3.6.1+（C5-2）：启动时清理 config_dir 下过期日志（默认保留 30 天）
     cleanup_old_logs()
 
@@ -6183,8 +7281,17 @@ def main():
 
     # DPI 感知必须在建窗口之前设置，否则高分屏上整套界面被系统位图放大变糊
     _enable_dpi_awareness()
-    root = tk.Tk()
-    ComicDownloaderApp(root)
+    root = TkinterDnD.Tk() if _DND_OK else tk.Tk()
+    app = ComicDownloaderApp(root)
+    if getattr(args, "autostart", False):
+        root.after(2500, app.start_download)
+    # 窗口/任务栏图标与桌面快捷方式保持一致
+    try:
+        _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comictool.ico")
+        if os.path.isfile(_ico):
+            root.iconbitmap(_ico)
+    except Exception:
+        pass
     if args.smoke_test:
         # 自检 + 2500ms 后自动销毁（打包后由 CI 调用，验证启动与核心逻辑）
         _smoke_check()
